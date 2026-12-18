@@ -28,6 +28,7 @@ export type Voucher = {
   recipient: string
   department: string
   date: string
+  createdAt: number
   total: number
   paid: number
   balance: number
@@ -51,6 +52,7 @@ export type LedgerEntry = {
   reason: string
   recordedBy: string
   date: string
+  createdAt: number
 }
 
 export type WorkspaceData = {
@@ -186,6 +188,7 @@ export async function loadWorkspace(userId: string): Promise<WorkspaceData> {
       recipient: String(data.departmentOrClient || ''),
       department: type === 'External sale' ? 'External client' : type === 'Stock in' ? 'Supplier' : String(data.departmentOrClient || ''),
       date: dateLabel(data.createdAt),
+      createdAt: dateMillis(data.createdAt),
       total: numberValue(data.totalAmount),
       paid: numberValue(data.advancePaid),
       balance: numberValue(data.balanceDue),
@@ -218,6 +221,7 @@ export async function loadWorkspace(userId: string): Promise<WorkspaceData> {
         reason: String(row.reason || ''),
         recordedBy: String(row.recordedBy || ''),
         date: dateLabel(row.createdAt),
+        createdAt: dateMillis(row.createdAt),
       }
     })
     : []

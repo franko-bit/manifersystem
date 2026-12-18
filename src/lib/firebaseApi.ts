@@ -1,4 +1,5 @@
 import { firebaseAuth } from './firebase'
+import { userFriendlyError } from './errors'
 
 export async function callFirebaseApi(
   action: string,
@@ -8,20 +9,25 @@ export async function callFirebaseApi(
   if (!user) throw new Error('Sign in before saving changes.')
 
   const token = await user.getIdToken()
-  const response = await fetch('/api/manifer', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ action, ...data }),
-  })
+  let response: Response
+  try {
+    response = await fetch('/api/manifer', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action, ...data }),
+    })
+  } catch (error) {
+    throw new Error(userFriendlyError(error))
+  }
 
   let result: { error?: string } = {}
   try {
     result = await response.json() as { error?: string }
   } catch {
-    throw new Error('The server returned a response MANIFER could not read.')
+    throw new Error('MANIFER received an unreadable response from the server. Refresh the page and try again.')
   }
-  if (!response.ok) throw new Error(result.error || 'The server could not save this change.')
+  if (!response.ok) throw new Error(userFriendlyError(result.error || 'The server could not save this change.'))
 }

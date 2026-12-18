@@ -8,7 +8,9 @@ import {
   FileSpreadsheet, LayoutDashboard, LogOut, Menu, MessageCircle, Plus, Printer, Search, Settings2,
   ShoppingBag, Sparkles, TrendingUp, Truck, Volume2, VolumeX, X,
 } from 'lucide-react'
-import { demoLedger, demoProducts, demoUsers, demoVouchers } from './lib/demo'
+import { demoLedger, demoProducts, demoVouchers } from './lib/demo'
+import { isInCurrentMonth } from './lib/dateFilters'
+import { userFriendlyError as errorText } from './lib/errors'
 import { firebaseAuth, firebaseConfigError, firestore } from './lib/firebase'
 import { callFirebaseApi } from './lib/firebaseApi'
 import { loadWorkspace, productFromFirestore, type LedgerEntry, type Product, type UserProfile, type Voucher } from './lib/workspace'
@@ -91,11 +93,20 @@ function internalProductionWhatsAppMessage(voucher: Voucher): string {
   ].join('\n')
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : 'Something went wrong. Please try again.'
+type LowStockAlarm = { stop: () => void }
+type CashChartEntry = { createdAt: number; entryType: 'CASH_IN' | 'CASH_OUT'; amount: number }
+
+function startOfWeek(date: Date, weeksBack = 0): Date {
+  const start = new Date(date.getFullYear(), date.getMonth(), date.getDate())
+  start.setDate(start.getDate() - ((start.getDay() + 6) % 7) - weeksBack * 7)
+  return start
 }
 
-type LowStockAlarm = { stop: () => void }
+function entriesInWeek(entries: CashChartEntry[], weekStart: Date): CashChartEntry[] {
+  const weekEnd = new Date(weekStart)
+  weekEnd.setDate(weekEnd.getDate() + 7)
+  return entries.filter(entry => entry.createdAt >= weekStart.getTime() && entry.createdAt < weekEnd.getTime())
+}
 
 function getLowStockSoundPreference(): boolean {
   try {
@@ -462,16 +473,16 @@ function App() {
       await refreshWorkspace()
       setNotice(`Added ${imported.length} products from ${file.name}.`)
     } catch (error) {
-      setNotice(error instanceof Error ? `Upload failed: ${error.message}` : 'Upload failed. Check the file and try again.')
+      setNotice(`Upload failed: ${errorText(error)}`)
     } finally {
       setSaving(false)
     }
   }
 
-  if (!client && !demoProfile) return <LoginScreen client={null} onSelectDemo={setDemoProfile} />
+  if (!client && !demoProfile) return <LoginScreen client={null} />
   if (!demoProfile && authLoading) return <LoadingScreen label="Connecting to MANIFER…" />
   if (!demoProfile && authError) return <ConnectionMessage message={`Could not check sign-in: ${authError}`} />
-  if (!session && !demoProfile) return <LoginScreen client={client} onSelectDemo={setDemoProfile} />
+  if (!session && !demoProfile) return <LoginScreen client={client} />
   if (!demoProfile && workspaceLoading && !profile) return <LoadingScreen label="Loading MANIFER…" />
   if (!demoProfile && (dataError || !profile)) return <ConnectionMessage message={dataError || 'Your MANIFER profile could not be loaded.'} onRetry={() => setRefreshVersion(value => value + 1)} onSignOut={() => {
     if (client) void signOut(client).catch(error => setNotice(`Sign out failed: ${errorText(error)}`))
@@ -508,7 +519,7 @@ function App() {
       {mobileNav && <button className="mobile-backdrop" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
       <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}>
         <div className="brand">
-          <div className="brand-mark"><span /></div>
+          <div className="brand-mark"><img src="/manifer-logo.jpg" alt="MANIFER logo" /></div>
           <div><strong>MANIFER</strong><small>PRINTING HOUSE</small></div>
           <button className="icon-btn sidebar-close" onClick={() => setMobileNav(false)} aria-label="Close menu"><X size={18} /></button>
         </div>
@@ -756,14 +767,14 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
 }
 
 function LoadingScreen({ label }: { label: string }) {
-  return <main className="connection-screen"><div className="connection-card"><div className="brand-mark"><span /></div><h1>MANIFER</h1><p>{label}</p></div></main>
+  return <main className="connection-screen"><div className="connection-card"><div className="brand-mark"><img src="/manifer-logo.jpg" alt="MANIFER logo" /></div><h1>MANIFER</h1><p>{label}</p></div></main>
 }
 
 function ConnectionMessage({ message, onRetry, onSignOut }: { message: string; onRetry?: () => void; onSignOut?: () => void }) {
-  return <main className="connection-screen"><div className="connection-card"><div className="brand-mark"><span /></div><h1>MANIFER</h1><p>{message}</p><div className="connection-actions">{onRetry && <button className="button button-primary" onClick={onRetry}>Retry connection</button>}{onSignOut && <button className="button button-secondary" onClick={onSignOut}>Sign out</button>}</div></div></main>
+  return <main className="connection-screen"><div className="connection-card"><div className="brand-mark"><img src="/manifer-logo.jpg" alt="MANIFER logo" /></div><h1>MANIFER</h1><p>{message}</p><div className="connection-actions">{onRetry && <button className="button button-primary" onClick={onRetry}>Retry connection</button>}{onSignOut && <button className="button button-secondary" onClick={onSignOut}>Sign out</button>}</div></div></main>
 }
 
-function LoginScreen({ client, onSelectDemo }: { client: Auth | null; onSelectDemo: (user: UserProfile) => void }) {
+function LoginScreen({ client }: { client: Auth | null }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -781,7 +792,7 @@ function LoginScreen({ client, onSelectDemo }: { client: Auth | null; onSelectDe
       setLoading(false)
     }
   }
-  return <main className="connection-screen"><div className="login-card"><div className="login-brand"><div className="brand-mark"><span /></div><div><strong>MANIFER</strong><small>PRINTING HOUSE</small></div></div><h1>Sign in</h1><p>Sign in to MANIFER.</p>{client ? <form onSubmit={signIn}><label className="form-label">Email<input type="email" autoComplete="email" value={email} onChange={event => setEmail(event.target.value)} required /></label><label className="form-label">Password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>{error && <div className="login-error">{error}</div>}<button className="button button-primary login-submit" disabled={loading}>{loading ? 'Signing in…' : 'Sign in'}</button></form> : <div className="login-error">{firebaseConfigError || 'The database is not set up. Live sign-in is not ready.'}</div>}<div className="demo-users"><div><b>Try a demo</b><span>Sample users and data. Changes are not saved.</span></div>{demoUsers.map(user => <button key={user.id} className="demo-user-button" onClick={() => onSelectDemo(user)}><span className="demo-avatar">{user.fullName.split(/\s+/).map(part => part[0]).slice(0, 2).join('').toUpperCase()}</span><span><b>{user.fullName}</b><small>{roleLabels[user.role]}</small></span><ArrowRight size={15} /></button>)}</div></div></main>
+  return <main className="connection-screen"><div className="login-card"><div className="login-brand"><div className="brand-mark"><img src="/manifer-logo.jpg" alt="MANIFER logo" /></div><div><strong>MANIFER</strong><small>PRINTING HOUSE</small></div></div><h1>Sign in</h1><p>Sign in to MANIFER.</p>{client ? <form onSubmit={signIn}><label className="form-label">Email<input type="email" autoComplete="email" value={email} onChange={event => setEmail(event.target.value)} required /></label><label className="form-label">Password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>{error && <div className="login-error">{error}</div>}<button className="button button-primary login-submit" disabled={loading}>{loading ? 'Signing in…' : 'Sign in'}</button></form> : <div className="login-error">{firebaseConfigError || 'The database is not set up. Live sign-in is not ready.'}</div>}</div></main>
 }
 
 function PageHeading({ eyebrow, title, description, action }: { eyebrow: string; title: string; description: string; action?: React.ReactNode }) {
@@ -872,30 +883,44 @@ function CreateUserForm({ client }: { client: Auth }) {
 }
 
 function Dashboard({ products, vouchers, ledger, lowStock, onNavigate, onCreate, canCreate, isDemo }: { products: Product[]; vouchers: Voucher[]; ledger: LedgerEntry[]; lowStock: Product[]; onNavigate: (page: string) => void; onCreate: () => void; canCreate: boolean; isDemo: boolean }) {
+  const [period, setPeriod] = useState<'month' | 'all'>('month')
+  const [weekPeriod, setWeekPeriod] = useState<'current' | 'previous'>('current')
+  const periodVouchers = period === 'month' ? vouchers.filter(item => isInCurrentMonth(item.createdAt)) : vouchers
+  const periodLedger = period === 'month' ? ledger.filter(item => isInCurrentMonth(item.createdAt)) : ledger
   const stockValue = products.reduce((sum, product) => sum + product.qty * product.cost, 0)
-  const ledgerCashIn = ledger.filter(item => item.entryType === 'CASH_IN').reduce((sum, entry) => sum + entry.amount, 0)
-  const cashIn = ledger.length ? ledgerCashIn : vouchers.filter(item => item.type === 'External sale').reduce((sum, voucher) => sum + voucher.paid, 0)
-  const cashOut = ledger.filter(item => item.entryType === 'CASH_OUT').reduce((sum, entry) => sum + entry.amount, 0)
+  const ledgerCashIn = periodLedger.filter(item => item.entryType === 'CASH_IN').reduce((sum, entry) => sum + entry.amount, 0)
+  const cashIn = ledger.length ? ledgerCashIn : periodVouchers.filter(item => item.type === 'External sale').reduce((sum, voucher) => sum + voucher.paid, 0)
+  const cashOut = periodLedger.filter(item => item.entryType === 'CASH_OUT').reduce((sum, entry) => sum + entry.amount, 0)
   const openBalances = vouchers.filter(item => item.type === 'External sale' && item.balance > 0).length
   const inStockCount = products.filter(product => product.qty > product.threshold).length
   const lowStockCount = products.filter(product => product.qty > 0 && product.qty <= product.threshold).length
   const outOfStockCount = products.filter(product => product.qty === 0).length
   const stockCount = Math.max(products.length, 1)
+  const chartEntries: CashChartEntry[] = ledger.length
+    ? ledger.flatMap(item => item.entryType === 'CASH_IN' || item.entryType === 'CASH_OUT'
+      ? [{ createdAt: item.createdAt, entryType: item.entryType, amount: item.amount }]
+      : [])
+    : vouchers.filter(item => item.type === 'External sale' && item.paid > 0)
+      .map(item => ({ createdAt: item.createdAt, entryType: 'CASH_IN', amount: item.paid }))
+  const selectedWeekStart = startOfWeek(new Date(), weekPeriod === 'current' ? 0 : 1)
+  const weekEntries = entriesInWeek(chartEntries, selectedWeekStart)
+  const weekCashIn = weekEntries.filter(item => item.entryType === 'CASH_IN').reduce((sum, item) => sum + item.amount, 0)
+  const weekCashOut = weekEntries.filter(item => item.entryType === 'CASH_OUT').reduce((sum, item) => sum + item.amount, 0)
   return <>
     <PageHeading eyebrow={isDemo ? 'SAMPLE DATA' : 'TODAY'} title="MANIFER overview" description={isDemo ? 'Sample stock, recent changes, and money.' : 'See your stock, recent changes, and money.'} action={canCreate ? <button className="button button-primary" onClick={onCreate}><Plus size={17} /> New exit slip</button> : undefined} />
-    <div className="snapshot-row"><div className="snapshot-label"><span className="snapshot-dot" /> {isDemo ? 'SAMPLE DATA' : 'CURRENT DATA'} <span className="snapshot-divider" /> <span>{isDemo ? 'For example only' : 'Updated just now'}</span></div><button className="date-filter">This month <ChevronDown size={15} /></button></div>
+    <div className="snapshot-row"><div className="snapshot-label"><span className="snapshot-dot" /> {isDemo ? 'SAMPLE DATA' : 'CURRENT DATA'} <span className="snapshot-divider" /> <span>{isDemo ? 'For example only' : 'Updated just now'}</span></div><select aria-label="Filter dashboard by date" className="date-filter" value={period} onChange={event => setPeriod(event.target.value === 'all' ? 'all' : 'month')}><option value="month">This month</option><option value="all">All time</option></select></div>
     <section className="stats-grid">
       <StatCard label="Stock value" value={money(stockValue)} note="All products" icon={<Boxes size={18} />} tone="green" trend="+8.2%" trendUp />
-      <StatCard label="Money received this month" value={money(cashIn)} note="Customer payments" icon={<ArrowDownLeft size={18} />} tone="blue" trend="+12.4%" trendUp />
-      <StatCard label="Money paid this month" value={money(cashOut)} note="Stock and supplier costs" icon={<ArrowUpRight size={18} />} tone="orange" trend="Stock in" />
+      <StatCard label={`Money received ${period === 'month' ? 'this month' : 'all time'}`} value={money(cashIn)} note="Customer payments" icon={<ArrowDownLeft size={18} />} tone="blue" trend="+12.4%" trendUp />
+      <StatCard label={`Money paid ${period === 'month' ? 'this month' : 'all time'}`} value={money(cashOut)} note="Stock and supplier costs" icon={<ArrowUpRight size={18} />} tone="orange" trend="Stock in" />
       <StatCard label="Unpaid customer bills" value={money(vouchers.filter(item => item.type === 'External sale').reduce((sum, item) => sum + item.balance, 0))} note="Money customers still owe" icon={<CreditCard size={18} />} tone="purple" trend={`${openBalances} open`} />
     </section>
     <section className="middle-grid">
       <div className="panel activity-panel">
-        <div className="panel-heading"><div><h2>Money this week</h2><p>Money received and paid</p></div><button className="select-small">This week <ChevronDown size={14} /></button></div>
-        <div className="chart-total"><strong>{money(cashIn + cashOut)}</strong><span className="trend-positive"><TrendingUp size={14} /> {isDemo ? 'Sample' : 'Live'}</span><small>payments saved</small></div>
-        <CashChart />
-        <div className="chart-legend"><span><i className="legend-in" /> Cash in <b>{money(cashIn)}</b></span><span><i className="legend-out" /> Cash out <b>{money(cashOut)}</b></span></div>
+        <div className="panel-heading"><div><h2>Money {weekPeriod === 'current' ? 'this week' : 'last week'}</h2><p>Money received and paid</p></div><select aria-label="Filter chart by week" className="select-small" value={weekPeriod} onChange={event => setWeekPeriod(event.target.value === 'previous' ? 'previous' : 'current')}><option value="current">This week</option><option value="previous">Last week</option></select></div>
+        <div className="chart-total"><strong>{money(weekCashIn + weekCashOut)}</strong><span className="trend-positive"><TrendingUp size={14} /> {isDemo ? 'Sample' : 'Live'}</span><small>payments saved</small></div>
+        <CashChart entries={weekEntries} weekStart={selectedWeekStart} />
+        <div className="chart-legend"><span><i className="legend-in" /> Cash in <b>{money(weekCashIn)}</b></span><span><i className="legend-out" /> Cash out <b>{money(weekCashOut)}</b></span></div>
       </div>
       <div className="panel stock-panel">
         <div className="panel-heading"><div><h2>Stock status</h2><p>Stock at a glance</p></div><button className="text-link" onClick={() => onNavigate('Inventory')}>View stock <ArrowRight size={14} /></button></div>
@@ -907,7 +932,8 @@ function Dashboard({ products, vouchers, ledger, lowStock, onNavigate, onCreate,
       <div className="panel transactions-panel">
         <div className="panel-heading"><div><h2>Recent stock changes</h2><p>Latest stock in and stock out</p></div><button className="text-link" onClick={() => onNavigate('Stock Out')}>View all <ArrowRight size={14} /></button></div>
         <div className="table-wrap"><table><thead><tr><th>SLIP</th><th>FOR</th><th>TYPE</th><th>AMOUNT</th><th>STATUS</th></tr></thead><tbody>
-          {vouchers.slice(0, 4).map(voucher => <tr key={voucher.id}><td><button className="voucher-number" onClick={() => onNavigate('Stock Out')}>#{voucher.number}</button><small>{voucher.date}</small></td><td><span className="recipient-cell">{voucher.recipient}</span><small>{voucher.department}</small></td><td><span className={`type-dot ${voucher.type === 'External sale' ? 'external' : voucher.type === 'Stock in' ? 'stockin' : 'internal'}`} />{voucher.type}</td><td className="amount-cell">{money(voucher.total)}</td><td><Status status={voucher.status} /></td></tr>)}
+          {periodVouchers.slice(0, 4).map(voucher => <tr key={voucher.id}><td><button className="voucher-number" onClick={() => onNavigate('Stock Out')}>#{voucher.number}</button><small>{voucher.date}</small></td><td><span className="recipient-cell">{voucher.recipient}</span><small>{voucher.department}</small></td><td><span className={`type-dot ${voucher.type === 'External sale' ? 'external' : voucher.type === 'Stock in' ? 'stockin' : 'internal'}`} />{voucher.type}</td><td className="amount-cell">{money(voucher.total)}</td><td><Status status={voucher.status} /></td></tr>)}
+          {periodVouchers.length === 0 && <tr><td colSpan={5} className="empty-state">No stock changes in this period.</td></tr>}
         </tbody></table></div>
       </div>
       <div className="panel lowstock-panel">
@@ -923,9 +949,24 @@ function StatCard({ label, value, note, icon, tone, trend, trendUp }: { label: s
   return <div className="stat-card"><div className="stat-top"><span>{label}</span><i className={`stat-icon ${tone}`}>{icon}</i></div><strong className="stat-value">{value}</strong><div className="stat-bottom"><span>{note}</span><em className={trendUp ? 'trend-positive' : 'trend-neutral'}>{trendUp && <TrendingUp size={13} />}{trend}</em></div></div>
 }
 
-function CashChart() {
-  const bars = [[36, 27], [52, 33], [42, 24], [76, 43], [58, 34], [91, 48], [68, 32]]
-  return <div className="chart"><div className="chart-y"><span>600k</span><span>400k</span><span>200k</span><span>0</span></div><div className="chart-area"><div className="chart-grid"><i /><i /><i /><i /></div><div className="chart-bars">{bars.map(([income, expense], index) => <div className="bar-group" key={index}><div className="bar-pair"><i style={{ height: `${income}%` }} /><i style={{ height: `${expense}%` }} /></div><span>{['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][index]}</span></div>)}</div></div></div>
+function CashChart({ entries, weekStart }: { entries: CashChartEntry[]; weekStart: Date }) {
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(weekStart)
+    date.setDate(date.getDate() + index)
+    const dayStart = date.getTime()
+    const nextDay = new Date(date)
+    nextDay.setDate(nextDay.getDate() + 1)
+    const dayEnd = nextDay.getTime()
+    const dayEntries = entries.filter(entry => entry.createdAt >= dayStart && entry.createdAt < dayEnd)
+    return {
+      label: date.toLocaleDateString(undefined, { weekday: 'short' }),
+      income: dayEntries.filter(entry => entry.entryType === 'CASH_IN').reduce((sum, entry) => sum + entry.amount, 0),
+      expense: dayEntries.filter(entry => entry.entryType === 'CASH_OUT').reduce((sum, entry) => sum + entry.amount, 0),
+    }
+  })
+  const maxAmount = Math.max(1, ...days.map(day => day.income + day.expense))
+  const axisValue = (ratio: number) => new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 0 }).format(maxAmount * ratio)
+  return <div className="chart"><div className="chart-y"><span>{axisValue(1)}</span><span>{axisValue(2 / 3)}</span><span>{axisValue(1 / 3)}</span><span>0</span></div><div className="chart-area"><div className="chart-grid"><i /><i /><i /><i /></div><div className="chart-bars">{days.map((day, index) => <div className="bar-group" key={index}><div className="bar-pair"><i style={{ height: `${day.income / maxAmount * 100}%` }} /><i style={{ height: `${day.expense / maxAmount * 100}%` }} /></div><span>{day.label}</span></div>)}</div></div></div>
 }
 
 function Status({ status }: { status: string }) {
@@ -1092,16 +1133,19 @@ function Returns({ vouchers, onReturn, canReturn }: { vouchers: Voucher[]; onRet
 }
 
 function CashLedger({ ledger }: { ledger: LedgerEntry[] }) {
-  const entries = ledger.map(entry => ({
+  const [period, setPeriod] = useState<'month' | 'all'>('month')
+  const visibleLedger = period === 'month' ? ledger.filter(item => isInCurrentMonth(item.createdAt)) : ledger
+  const entries = visibleLedger.map(entry => ({
     ...entry,
     label: entry.entryType === 'CASH_IN' ? 'Cash in' : entry.entryType === 'CASH_OUT' ? 'Cash out' : entry.entryType === 'RETURN_BACK' ? 'Return back' : 'Stock adjustment',
   }))
   const totalIn = entries.filter(item => item.entryType === 'CASH_IN').reduce((sum, item) => sum + item.amount, 0)
   const totalOut = entries.filter(item => item.entryType === 'CASH_OUT').reduce((sum, item) => sum + item.amount, 0)
+  const periodLabel = period === 'month' ? 'this month' : 'all time'
   return <>
     <PageHeading eyebrow="MONEY" title="Cash records" description="See money paid by customers and money paid to suppliers." action={<button className="button button-secondary" onClick={() => window.print()}><Printer size={15} /> Print</button>} />
-    <div className="stats-grid cash-stats"><StatCard label="Money received" value={money(totalIn)} note="This month" icon={<ArrowDownLeft size={18} />} tone="green" trend="+12.4%" trendUp /><StatCard label="Money paid" value={money(totalOut)} note="This month" icon={<ArrowUpRight size={18} />} tone="orange" trend="−4.1%" /><StatCard label="Money left" value={money(totalIn - totalOut)} note="Received minus paid" icon={<ArrowLeftRight size={18} />} tone="blue" trend="Healthy" trendUp /></div>
-    <div className="panel inventory-panel"><div className="inventory-toolbar"><span className="section-description">{entries.length} payments and changes</span></div><div className="table-wrap"><table><thead><tr><th>DETAILS</th><th>SLIP</th><th>DATE</th><th>TYPE</th><th>AMOUNT</th></tr></thead><tbody>{entries.map(item => <tr key={item.id}><td><div className="cash-description"><i className={item.entryType === 'CASH_IN' ? 'cash-in-icon' : 'cash-out-icon'}>{item.entryType === 'CASH_IN' ? <ArrowDownLeft size={15} /> : <ArrowUpRight size={15} />}</i><b>{item.label}</b></div><small>{item.qtyChange === null ? item.reason : `${item.reason} · Amount ${item.qtyChange > 0 ? '+' : ''}${item.qtyChange}`}</small></td><td>{item.voucherNumber ? `#${item.voucherNumber}` : '—'}</td><td>{item.date}</td><td><span className={`cash-type ${item.entryType === 'CASH_IN' ? 'cash-type-in' : item.entryType === 'CASH_OUT' ? 'cash-type-out' : 'cash-type-neutral'}`}>{item.label}</span></td><td className={`amount-cell ${item.entryType === 'CASH_IN' ? 'positive-amount' : item.entryType === 'CASH_OUT' ? 'negative-amount' : ''}`}>{money(item.amount)}</td></tr>)}</tbody></table>{entries.length === 0 && <div className="empty-state">No payments yet.</div>}</div></div>
+    <div className="stats-grid cash-stats"><StatCard label="Money received" value={money(totalIn)} note={periodLabel} icon={<ArrowDownLeft size={18} />} tone="green" trend="+12.4%" trendUp /><StatCard label="Money paid" value={money(totalOut)} note={periodLabel} icon={<ArrowUpRight size={18} />} tone="orange" trend="−4.1%" /><StatCard label="Money left" value={money(totalIn - totalOut)} note="Received minus paid" icon={<ArrowLeftRight size={18} />} tone="blue" trend="Healthy" trendUp /></div>
+    <div className="panel inventory-panel"><div className="inventory-toolbar"><span className="section-description">{entries.length} payments and changes · {periodLabel}</span><select aria-label="Filter cash records by date" className="date-filter" value={period} onChange={event => setPeriod(event.target.value === 'all' ? 'all' : 'month')}><option value="month">This month</option><option value="all">All time</option></select></div><div className="table-wrap"><table><thead><tr><th>DETAILS</th><th>SLIP</th><th>DATE</th><th>TYPE</th><th>AMOUNT</th></tr></thead><tbody>{entries.map(item => <tr key={item.id}><td><div className="cash-description"><i className={item.entryType === 'CASH_IN' ? 'cash-in-icon' : 'cash-out-icon'}>{item.entryType === 'CASH_IN' ? <ArrowDownLeft size={15} /> : <ArrowUpRight size={15} />}</i><b>{item.label}</b></div><small>{item.qtyChange === null ? item.reason : `${item.reason} · Amount ${item.qtyChange > 0 ? '+' : ''}${item.qtyChange}`}</small></td><td>{item.voucherNumber ? `#${item.voucherNumber}` : '—'}</td><td>{item.date}</td><td><span className={`cash-type ${item.entryType === 'CASH_IN' ? 'cash-type-in' : item.entryType === 'CASH_OUT' ? 'cash-type-out' : 'cash-type-neutral'}`}>{item.label}</span></td><td className={`amount-cell ${item.entryType === 'CASH_IN' ? 'positive-amount' : item.entryType === 'CASH_OUT' ? 'negative-amount' : ''}`}>{money(item.amount)}</td></tr>)}</tbody></table>{entries.length === 0 && <div className="empty-state">No cash records in this period.</div>}</div></div>
   </>
 }
 

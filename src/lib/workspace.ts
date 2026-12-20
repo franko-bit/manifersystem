@@ -19,6 +19,7 @@ export type Product = {
   cost: number
   price: number
   color: string
+  updatedAt?: number
 }
 
 export type Voucher = {
@@ -112,6 +113,7 @@ export function productFromFirestore(id: string, row: Record<string, unknown>): 
     cost: numberValue(row.costPrice),
     price: numberValue(row.sellingPrice),
     color: productColor(category),
+    updatedAt: dateMillis(row.updatedAt),
   }
 }
 

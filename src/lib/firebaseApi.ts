@@ -5,6 +5,13 @@ export async function callFirebaseApi(
   action: string,
   data: Record<string, unknown> = {},
 ): Promise<void> {
+  await callFirebaseApiResult(action, data)
+}
+
+export async function callFirebaseApiResult<T extends Record<string, unknown>>(
+  action: string,
+  data: Record<string, unknown> = {},
+): Promise<T> {
   const user = firebaseAuth?.currentUser
   if (!user) throw new Error('Sign in before saving changes.')
 
@@ -23,11 +30,12 @@ export async function callFirebaseApi(
     throw new Error(userFriendlyError(error))
   }
 
-  let result: { error?: string } = {}
+  let result: T & { error?: string }
   try {
-    result = await response.json() as { error?: string }
+    result = await response.json() as T & { error?: string }
   } catch {
     throw new Error('MANIFER received an unreadable response from the server. Refresh the page and try again.')
   }
   if (!response.ok) throw new Error(userFriendlyError(result.error || 'The server could not save this change.'))
+  return result
 }

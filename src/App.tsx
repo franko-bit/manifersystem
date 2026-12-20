@@ -5,14 +5,16 @@ import { collection, onSnapshot } from 'firebase/firestore'
 import {
   ArrowDownLeft, ArrowDownToLine, ArrowLeftRight, ArrowRight, ArrowUpRight, Bell,
   Boxes, BriefcaseBusiness, Check, ChevronDown, CircleAlert, ClipboardList, CreditCard,
-  FileSpreadsheet, LayoutDashboard, LogOut, Menu, MessageCircle, Plus, Printer, Search, Settings2,
+  Download, FileSpreadsheet, LayoutDashboard, LogOut, Menu, MessageCircle, Plus, Printer, Search, Settings2,
   ShoppingBag, Sparkles, TrendingUp, Truck, Volume2, VolumeX, X,
 } from 'lucide-react'
+import OfflineStock from './components/OfflineStock'
 import { demoLedger, demoProducts, demoVouchers } from './lib/demo'
 import { isInCurrentMonth } from './lib/dateFilters'
 import { userFriendlyError as errorText } from './lib/errors'
 import { firebaseAuth, firebaseConfigError, firestore } from './lib/firebase'
 import { callFirebaseApi } from './lib/firebaseApi'
+import { getCachedWorkspace, getStockQueue, saveCachedWorkspace } from './lib/offlineStock'
 import { loadWorkspace, productFromFirestore, type LedgerEntry, type Product, type UserProfile, type Voucher } from './lib/workspace'
 
 const navItems = [
@@ -23,6 +25,7 @@ const navItems = [
   { label: 'Returns', icon: ArrowLeftRight },
   { label: 'Cash records', icon: CreditCard },
   { label: 'Reports', icon: FileSpreadsheet },
+  { label: 'Offline stock', icon: Boxes },
 ]
 
 const roleLabels: Record<UserProfile['role'], string> = {
@@ -35,11 +38,12 @@ const roleLabels: Record<UserProfile['role'], string> = {
 const roleResponsibilities: { role: UserProfile['role']; access: string; responsibilities: string[] }[] = [
   {
     role: 'boss',
-    access: 'Can view, but cannot change',
+    access: 'View operations; manage offline access and conflicts',
     responsibilities: [
       'Check stock, prices, low-stock warnings, and reports.',
       'Review exit slips and cash records.',
       'Follow up on unpaid bills and items due back.',
+      'Set offline stock allocations and resolve negative-stock conflicts.',
     ],
   },
   {
@@ -50,6 +54,7 @@ const roleResponsibilities: { role: UserProfile['role']; access: string; respons
       'Receive new stock, set prices, and record supplier payments.',
       'Make exit slips for teams and customers. Record returns and customer payments.',
       'Keep stock counts correct and report damaged or missing items.',
+      'Record stock movements offline within the allowance; synced history cannot be changed or deleted.',
     ],
   },
   {
@@ -95,6 +100,15 @@ function internalProductionWhatsAppMessage(voucher: Voucher): string {
 
 type LowStockAlarm = { stop: () => void }
 type CashChartEntry = { createdAt: number; entryType: 'CASH_IN' | 'CASH_OUT'; amount: number }
+type InventoryActivity = {
+  id: string
+  title: string
+  detail: string
+  productId: string
+  severity: 'critical' | 'warning' | 'info'
+}
+
+type ProductStockState = Pick<Product, 'name' | 'sku' | 'unit' | 'qty' | 'threshold'>
 
 function startOfWeek(date: Date, weeksBack = 0): Date {
   const start = new Date(date.getFullYear(), date.getMonth(), date.getDate())
@@ -175,6 +189,7 @@ function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [demoProfile, setDemoProfile] = useState<UserProfile | null>(null)
   const [products, setProducts] = useState<Product[]>([])
+  const [inventoryActivities, setInventoryActivities] = useState<InventoryActivity[]>([])
   const [vouchers, setVouchers] = useState<Voucher[]>([])
   const [ledger, setLedger] = useState<LedgerEntry[]>([])
   const [workspaceLoading, setWorkspaceLoading] = useState(false)
@@ -190,6 +205,60 @@ function App() {
   const [mobileNav, setMobileNav] = useState(false)
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false)
   const [notice, setNotice] = useState('')
+  const [online, setOnline] = useState(() => navigator.onLine)
+  const [pendingStockCount, setPendingStockCount] = useState(0)
+  const [stockSyncing, setStockSyncing] = useState(false)
+  const [stockConflictCount, setStockConflictCount] = useState(0)
+  const [installPrompt, setInstallPrompt] = useState<(Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null>(null)
+  const [iosInstallGuide, setIosInstallGuide] = useState(false)
+  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const reloadAfterUpdate = useRef(false)
+  const previousProducts = useRef(new Map<string, ProductStockState>())
+  const hasInitialProducts = useRef(false)
+
+  useEffect(() => {
+    const handleOnline = () => setOnline(navigator.onLine)
+    window.addEventListener('online', handleOnline)
+    window.addEventListener('offline', handleOnline)
+    return () => {
+      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleOnline)
+    }
+  }, [])
+
+  useEffect(() => {
+    const captureInstallPrompt = (event: Event) => {
+      event.preventDefault()
+      setInstallPrompt(event as Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> })
+    }
+    window.addEventListener('beforeinstallprompt', captureInstallPrompt)
+    return () => window.removeEventListener('beforeinstallprompt', captureInstallPrompt)
+  }, [])
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return
+    let active = true
+    const handleControllerChange = () => {
+      if (reloadAfterUpdate.current) window.location.reload()
+    }
+    navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange)
+    void navigator.serviceWorker.register('/sw.js').then(registration => {
+      if (!active) return
+      if (registration.waiting && navigator.serviceWorker.controller) setUpdateAvailable(true)
+      registration.addEventListener('updatefound', () => {
+        const worker = registration.installing
+        worker?.addEventListener('statechange', () => {
+          if (worker.state === 'installed' && navigator.serviceWorker.controller) setUpdateAvailable(true)
+        })
+      })
+    }).catch(error => {
+      if (active) setNotice(`Offline app setup failed: ${errorText(error)}`)
+    })
+    return () => {
+      active = false
+      navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange)
+    }
+  }, [])
 
   useEffect(() => {
     if (!client) {
@@ -233,25 +302,107 @@ function App() {
         setProducts(data.products)
         setVouchers(data.vouchers)
         setLedger(data.ledger)
+        void saveCachedWorkspace(session.uid, data.profile, data.products).catch(error => {
+          if (active) setNotice(`Could not save an offline stock snapshot: ${errorText(error)}`)
+        })
       })
-      .catch(error => {
-        if (active) setDataError(errorText(error))
+      .catch(async error => {
+        if (!active) return
+        try {
+          const cached = await getCachedWorkspace(session.uid)
+          if (cached) {
+            setProfile(cached.profile)
+            setProducts(cached.products)
+            setVouchers([])
+            setLedger([])
+            setDataError('')
+          } else {
+            setDataError(errorText(error))
+          }
+        } catch (cacheError) {
+          setDataError(`Could not load live or saved stock: ${errorText(cacheError)}`)
+        }
       })
       .finally(() => {
         if (active) setWorkspaceLoading(false)
       })
     return () => { active = false }
-  }, [client, session, refreshVersion])
+  }, [client, session, refreshVersion, online])
 
   useEffect(() => {
-    if (!firestore || !session) return
+    previousProducts.current.clear()
+    hasInitialProducts.current = false
+    setInventoryActivities([])
+    if (!firestore || !session || !online) return
     return onSnapshot(collection(firestore, 'products'), snapshot => {
-      setProducts(snapshot.docs
+      const nextProducts = snapshot.docs
         .map(item => productFromFirestore(item.id, item.data()))
-        .sort((left, right) => left.name.localeCompare(right.name)))
+        .sort((left, right) => left.name.localeCompare(right.name))
+      const nextStates = new Map(nextProducts.map(product => [product.id, {
+        name: product.name,
+        sku: product.sku,
+        unit: product.unit,
+        qty: product.qty,
+        threshold: product.threshold,
+      }]))
+      const activities: InventoryActivity[] = []
+
+      if (hasInitialProducts.current) {
+        for (const product of nextProducts) {
+          const previous = previousProducts.current.get(product.id)
+          if (!previous) continue
+          if (previous.qty !== product.qty) {
+            const stockout = product.qty <= 0 && previous.qty > 0
+            const lowStock = product.qty > 0 && product.qty <= product.threshold && previous.qty > previous.threshold
+            const increased = product.qty > previous.qty
+            activities.push({
+              id: `${product.id}-${Date.now()}-${activities.length}`,
+              title: stockout ? 'Stockout alert' : lowStock ? 'Low-stock alert' : increased ? 'Stock increased' : 'Stock decreased',
+              detail: `${product.name} (${product.sku}): ${previous.qty} → ${product.qty} ${product.unit}.`,
+              productId: product.id,
+              severity: stockout ? 'critical' : lowStock ? 'warning' : 'info',
+            })
+          }
+          if (previous.threshold !== product.threshold) {
+            activities.push({
+              id: `${product.id}-threshold-${Date.now()}-${activities.length}`,
+              title: 'Low-stock level changed',
+              detail: `${product.name}: ${previous.threshold} → ${product.threshold} ${product.unit}.`,
+              productId: product.id,
+              severity: 'info',
+            })
+          }
+        }
+      }
+
+      if (activities.length > 0) {
+        setInventoryActivities(current => [...activities, ...current].slice(0, 20))
+      }
+      previousProducts.current = nextStates
+      hasInitialProducts.current = true
+      setProducts(nextProducts)
+      if (profile) {
+        void saveCachedWorkspace(session.uid, profile, nextProducts).catch(error => {
+          setNotice(`Could not update the offline stock snapshot: ${errorText(error)}`)
+        })
+      }
     }, error => {
       setDataError(`Could not watch stock changes: ${errorText(error)}`)
     })
+  }, [online, profile, session])
+
+  useEffect(() => {
+    if (!session) {
+      setPendingStockCount(0)
+      return
+    }
+    let active = true
+    void getStockQueue(session.uid).then(queue => {
+      if (active) setPendingStockCount(queue.filter(event => event.status === 'pending').length)
+    }).catch(error => {
+      if (active) setNotice(`Could not read the local stock queue: ${errorText(error)}`)
+    })
+    return () => { active = false }
   }, [session])
 
   useEffect(() => {
@@ -493,16 +644,22 @@ function App() {
   const viewProducts = demoProfile ? demoProducts : products
   const viewVouchers = demoProfile ? demoVouchers : vouchers
   const viewLedger = demoProfile ? demoLedger : ledger
-  const lowStock = viewProducts.filter(product => product.qty <= product.threshold)
+  const lowStock = viewProducts.filter(product => product.qty > 0 && product.qty <= product.threshold)
+  const outOfStock = viewProducts.filter(product => product.qty <= 0)
 
   const visibleNav = navItems.filter(item => {
     if (item.label === 'Stock In' && (demoProfile || viewProfile.role !== 'storekeeper')) return false
     if (item.label === 'Returns' && viewProfile.role !== 'storekeeper' && viewProfile.role !== 'boss') return false
     if (item.label === 'Cash records' && viewProfile.role !== 'boss' && viewProfile.role !== 'storekeeper') return false
+    if (item.label === 'Offline stock' && viewProfile.role !== 'boss' && viewProfile.role !== 'storekeeper') return false
     return true
   })
   const canIssue = !demoProfile && viewProfile.role !== 'boss'
   const canManageProducts = !demoProfile && viewProfile.role === 'storekeeper'
+  const isStandalone = window.matchMedia('(display-mode: standalone)').matches
+    || (navigator as Navigator & { standalone?: boolean }).standalone === true
+  const isIosDevice = /iPad|iPhone|iPod/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 
   function signOutFromWorkspace(): void {
     setWorkspaceMenuOpen(false)
@@ -552,10 +709,8 @@ function App() {
         <div className="nav-caption tools-caption">MANAGEMENT</div>
         <nav className="primary-nav">
           <button className={`nav-link ${activePage === 'Team & access' ? 'active' : ''}`} onClick={() => { setActivePage('Team & access'); setMobileNav(false) }}><BriefcaseBusiness size={18} /><span>Team & access</span></button>
-          <button className="nav-link" onClick={() => setNotice('Workspace settings are coming soon.')}><Settings2 size={18} /><span>Settings</span></button>
         </nav>
         <div className="sidebar-bottom">
-          <div className="help-card"><div className="help-icon"><Sparkles size={16} /></div><strong>Need help?</strong><p>Contact us if you have a problem using MANIFER.</p><button onClick={() => setNotice('Support: hello@manifer.rw')}>Contact us <ArrowRight size={14} /></button></div>
           <button className="profile" onClick={signOutFromWorkspace}><div className="avatar">{viewProfile.fullName.split(/\s+/).map(part => part[0]).slice(0, 2).join('').toUpperCase()}</div><div className="profile-copy"><b>{viewProfile.fullName}</b><span>{demoProfile ? 'Demo mode · Exit' : roleLabels[viewProfile.role]}</span></div><LogOut size={16} /></button>
         </div>
       </aside>
@@ -565,9 +720,22 @@ function App() {
           <button className="icon-btn mobile-menu" onClick={() => setMobileNav(true)} aria-label="Open menu"><Menu size={20} /></button>
           <div className="breadcrumb">MANIFER Kigali <span>/</span> <b>{activePage}</b></div>
           <div className="topbar-right">
-            <div className="live-status"><span /> {demoProfile ? 'Demo view' : 'System ready'}</div>
+            <div className={`live-status ${online ? '' : 'offline'}`}><span /> {demoProfile ? 'Demo view' : stockSyncing ? 'Syncing…' : online ? `Online · ${pendingStockCount} pending` : `Offline · ${pendingStockCount} pending`}</div>
+            {!demoProfile && !online && <span className="offline-indicator"><span /> Offline</span>}
+            {!demoProfile && updateAvailable && <button className="button button-secondary install-button" onClick={() => {
+              reloadAfterUpdate.current = true
+              navigator.serviceWorker.controller?.postMessage({ type: 'SKIP_WAITING' })
+            }}>Update ready</button>}
+            {!demoProfile && viewProfile.role === 'boss' && stockConflictCount > 0 && <button className="button button-review-conflicts" onClick={() => setActivePage('Offline stock')}>{stockConflictCount} stock conflict{stockConflictCount === 1 ? '' : 's'}</button>}
+            {!demoProfile && !isStandalone && !installPrompt && isIosDevice && <button className="button button-secondary install-button" onClick={() => setIosInstallGuide(true)}><Download size={14} /> Install</button>}
+            {!demoProfile && installPrompt && <button className="button button-secondary install-button" onClick={() => {
+              const prompt = installPrompt
+              void prompt.prompt().then(() => prompt.userChoice).then(() => setInstallPrompt(null)).catch(error => setNotice(`Could not open the install prompt: ${errorText(error)}`))
+            }}><Download size={14} /> Install app</button>}
             <NotificationsMenu
               lowStock={lowStock}
+              outOfStock={outOfStock}
+              inventoryActivities={inventoryActivities}
               vouchers={viewVouchers}
               role={viewProfile.role}
               isDemo={Boolean(demoProfile)}
@@ -586,18 +754,22 @@ function App() {
           {activePage === 'Cash records' && (viewProfile.role === 'boss' || viewProfile.role === 'storekeeper') && <CashLedger ledger={viewLedger} />}
           {activePage === 'Reports' && <Reports products={viewProducts} vouchers={viewVouchers} />}
           {activePage === 'Team & access' && <RoleResponsibilities currentRole={viewProfile.role} client={client} canManageUsers={!demoProfile && viewProfile.role === 'boss'} />}
+          {!demoProfile && (viewProfile.role === 'boss' || viewProfile.role === 'storekeeper') && <OfflineStock hidden={activePage !== 'Offline stock'} profile={viewProfile} products={viewProducts} onProductsRefreshed={setProducts} onNotice={setNotice} onQueueCountChanged={setPendingStockCount} onSyncStateChange={setStockSyncing} onConflictCountChanged={setStockConflictCount} />}
         </div>
       </main>
       {showVoucher && !demoProfile && <VoucherModal products={viewProducts} role={viewProfile.role} initialType={initialVoucherType} onClose={() => setShowVoucher(false)} onSubmit={createVoucher} saving={saving} />}
       {showProduct && !demoProfile && <ProductModal product={editingProduct} onClose={() => { setShowProduct(false); setEditingProduct(null) }} onSubmit={saveProduct} saving={saving} />}
       {payingVoucher && !demoProfile && <SettlementModal voucher={payingVoucher} onClose={() => setPayingVoucher(null)} onSubmit={settleVoucher} saving={saving} />}
+      {iosInstallGuide && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setIosInstallGuide(false) }}><div className="modal ios-install-modal" role="dialog" aria-modal="true" aria-labelledby="ios-install-title"><div className="modal-heading"><div><h2 id="ios-install-title">Install MANIFER</h2><p>Add MANIFER to your iPhone or iPad home screen.</p></div><button className="icon-btn" onClick={() => setIosInstallGuide(false)} aria-label="Close install instructions"><X size={17} /></button></div><ol><li>Tap the <b>Share</b> button in Safari.</li><li>Scroll down and choose <b>Add to Home Screen</b>.</li><li>Tap <b>Add</b> to finish.</li></ol><div className="modal-actions"><button className="button button-primary" onClick={() => setIosInstallGuide(false)}>Got it</button></div></div></div>}
       {notice && <div className="toast"><Check size={17} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss"><X size={15} /></button></div>}
     </div>
   )
 }
 
-function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
+function NotificationsMenu({ lowStock, outOfStock, inventoryActivities, vouchers, role, isDemo, onNavigate }: {
   lowStock: Product[]
+  outOfStock: Product[]
+  inventoryActivities: InventoryActivity[]
   vouchers: Voucher[]
   role: UserProfile['role']
   isDemo: boolean
@@ -608,10 +780,12 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
   const [alarmPlaying, setAlarmPlaying] = useState(false)
   const [soundError, setSoundError] = useState('')
   const previousLowStockIds = useRef(new Set<string>())
+  const previousOutOfStockIds = useRef(new Set<string>())
   const alarmStopRef = useRef<(() => void) | null>(null)
   const alarmStartRef = useRef<Promise<void> | null>(null)
   const alarmRequestRef = useRef(0)
   const canSeeLowStock = role === 'boss' || role === 'storekeeper'
+  const canSeeInventoryUpdates = role === 'boss' || role === 'storekeeper'
   const pendingReturns = vouchers.filter(item => item.returnable && !item.returned && item.type !== 'Stock in')
   const unpaidVouchers = vouchers.filter(item => item.type === 'External sale' && item.balance > 0)
 
@@ -656,15 +830,20 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
   }, [])
 
   useEffect(() => {
-    const currentIds = new Set(lowStock.map(product => product.id))
-    const newlyLow = [...currentIds].some(id => !previousLowStockIds.current.has(id))
-    previousLowStockIds.current = currentIds
-    if (soundEnabled && canSeeLowStock && newlyLow) {
+    const currentLowIds = new Set(lowStock.map(product => product.id))
+    const currentOutIds = new Set(outOfStock.map(product => product.id))
+    const newlyLow = [...currentLowIds].some(id =>
+      !previousLowStockIds.current.has(id) && !previousOutOfStockIds.current.has(id),
+    )
+    const newlyOut = [...currentOutIds].some(id => !previousOutOfStockIds.current.has(id))
+    previousLowStockIds.current = currentLowIds
+    previousOutOfStockIds.current = currentOutIds
+    if (soundEnabled && canSeeLowStock && (newlyLow || newlyOut)) {
       void startAlarm().catch(error => {
         setSoundError(`Could not play the alarm: ${errorText(error)}`)
       })
     }
-  }, [lowStock, soundEnabled, canSeeLowStock, startAlarm])
+  }, [lowStock, outOfStock, soundEnabled, canSeeLowStock, startAlarm])
 
   async function toggleSound(): Promise<void> {
     if (soundEnabled) {
@@ -674,7 +853,7 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
     }
     setSoundError('')
     try {
-      if (canSeeLowStock && lowStock.length > 0) await startAlarm()
+      if (canSeeLowStock && (lowStock.length > 0 || outOfStock.length > 0)) await startAlarm()
       setSoundEnabled(true)
     } catch (error) {
       setSoundError(`Could not play the alarm: ${errorText(error)}`)
@@ -691,36 +870,52 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
   }
 
   const alerts = [
+    ...(canSeeLowStock && outOfStock.length > 0 ? [{
+      title: 'Out of stock',
+      detail: `${outOfStock.length} product${outOfStock.length === 1 ? ' is' : 's are'} unavailable.`,
+      page: 'Inventory',
+      count: outOfStock.length,
+    }] : []),
     ...(canSeeLowStock && lowStock.length > 0 ? [{
       title: 'Low stock',
-      detail: `${lowStock.length} product${lowStock.length === 1 ? '' : 's'} need more stock.`,
+      detail: `${lowStock.length} product${lowStock.length === 1 ? ' needs' : 's need'} more stock.`,
       page: 'Inventory',
+      count: lowStock.length,
+    }] : []),
+    ...(canSeeInventoryUpdates && inventoryActivities.length > 0 ? [{
+      title: 'Inventory updates',
+      detail: `${inventoryActivities.length} recent stock change${inventoryActivities.length === 1 ? '' : 's'} to review.`,
+      page: 'Inventory',
+      count: inventoryActivities.length,
     }] : []),
     ...((role === 'boss' || role === 'storekeeper') && pendingReturns.length > 0 ? [{
       title: 'Items to return',
       detail: `${pendingReturns.length} item${pendingReturns.length === 1 ? '' : 's'} must come back.`,
       page: 'Returns',
+      count: pendingReturns.length,
     }] : []),
     ...((role === 'boss' || role === 'storekeeper' || role === 'sales') && unpaidVouchers.length > 0 ? [{
       title: 'Unpaid customer bills',
       detail: `${unpaidVouchers.length} customer bill${unpaidVouchers.length === 1 ? ' still needs' : 's still need'} payment.`,
       page: 'Stock Out',
+      count: unpaidVouchers.length,
     }] : []),
   ]
+  const alertCount = alerts.reduce((total, alert) => total + alert.count, 0)
 
   return <div className="notification-area">
     <button
       className="icon-btn notification-btn"
-      aria-label={`Notifications${alerts.length ? `, ${alerts.length} alerts` : ''}`}
+      aria-label={`Notifications${alertCount ? `, ${alertCount} alerts` : ''}`}
       aria-expanded={open}
       onClick={() => setOpen(value => !value)}
     >
       <Bell size={18} />
-      {alerts.length > 0 && <span className="notification-count">{alerts.length}</span>}
+      {alertCount > 0 && <span className="notification-count">{alertCount > 99 ? '99+' : alertCount}</span>}
     </button>
     {open && <section className="notification-panel" aria-label="Notifications">
       <div className="notification-heading">
-        <div><b>Alerts</b><span>{isDemo ? 'Sample data' : 'Current data'}</span></div>
+        <div><b>{role === 'boss' ? 'Inventory alerts' : 'Alerts'}</b><span>{isDemo ? 'Sample data' : 'Current data'}</span></div>
         <div className="notification-actions">
           {canSeeLowStock && <button
             className={`notification-sound ${soundEnabled ? 'enabled' : ''}`}
@@ -730,11 +925,20 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
             {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
             {soundEnabled ? 'Disable sound' : 'Enable sound'}
           </button>}
-          {soundEnabled && !alarmPlaying && lowStock.length > 0 && <button className="notification-start-alarm" onClick={() => { void startAlarmFromClick() }}>Start alarm</button>}
+          {soundEnabled && !alarmPlaying && (lowStock.length > 0 || outOfStock.length > 0) && <button className="notification-start-alarm" onClick={() => { void startAlarmFromClick() }}>Start alarm</button>}
           {alarmPlaying && <button className="notification-stop-alarm" onClick={stopAlarm}>Stop alarm</button>}
           <button className="notification-close" onClick={() => setOpen(false)} aria-label="Close alerts"><X size={15} /></button>
         </div>
       </div>
+      {canSeeLowStock && outOfStock.length > 0 && <section className="low-stock-alerts out-of-stock-alerts" aria-label="Out-of-stock alert">
+        <div className="low-stock-alert-heading">
+          <b>Out of stock — urgent</b>
+          <span>{outOfStock.length} product{outOfStock.length === 1 ? '' : 's'}</span>
+        </div>
+        <button className="out-of-stock-review" onClick={() => { onNavigate('Inventory'); setOpen(false) }}>
+          {outOfStock.length} product{outOfStock.length === 1 ? ' is' : 's are'} unavailable. Review stock in Inventory.
+        </button>
+      </section>}
       {canSeeLowStock && lowStock.length > 0 && <section className="low-stock-alerts" aria-label="Low stock products">
         <div className="low-stock-alert-heading">
           <b>Low stock — action needed</b>
@@ -752,8 +956,18 @@ function NotificationsMenu({ lowStock, vouchers, role, isDemo, onNavigate }: {
           </span>
         </button>)}
       </section>}
+      {canSeeInventoryUpdates && inventoryActivities.length > 0 && <section className="inventory-activity-alerts" aria-label="Recent inventory updates">
+        <div className="low-stock-alert-heading"><b>Recent inventory updates</b><span>{inventoryActivities.length}</span></div>
+        <div className="notification-list">{inventoryActivities.slice(0, 8).map(activity => (
+          <button key={activity.id} className="notification-item" onClick={() => { onNavigate('Inventory'); setOpen(false) }}>
+            <span className={`notification-alert-icon ${activity.severity}`}><CircleAlert size={16} /></span>
+            <span><b>{activity.title}</b><small>{activity.detail}</small></span>
+            <ArrowRight size={14} />
+          </button>
+        ))}</div>
+      </section>}
       {soundError && <p className="notification-sound-error" role="alert">{soundError}</p>}
-      {alerts.length === 0
+      {alertCount === 0
         ? <p className="notification-empty">No alerts right now.</p>
         : <div className="notification-list">{alerts.map(alert => (
           <button key={alert.title} className="notification-item" onClick={() => { onNavigate(alert.page); setOpen(false) }}>

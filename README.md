@@ -59,8 +59,8 @@ These are public app settings. The Admin service account fields in `.env.example
 
 | Role | Responsibilities and access |
 |---|---|
-| Boss | View stock, exit slips, cash records, reports, low-stock warnings, items due back, and unpaid bills. Only the Boss can add users and choose roles. |
-| Storekeeper | Add products and upload stock files. Receive stock, set prices, make exit slips, record returns, and enter payments. |
+| Boss | View stock, exit slips, cash records, reports, low-stock warnings, items due back, and unpaid bills. Set offline allocations and review stock conflicts. Only the Boss can add users and choose roles. |
+| Storekeeper | Add products and upload stock files. Receive stock, set prices, make exit slips, record returns and payments, and record offline stock movements within assigned limits. Synced history cannot be changed or deleted. |
 | Production Lead | Manage production work, check stock, and make exit slips for production jobs. Cannot add users or choose roles. |
 | Sales | Check stock and prices. Make customer exit slips, record deposits, and enter later payments. |
 
@@ -83,8 +83,26 @@ Choose one of four **demo users** on the sign-in screen: Boss, Storekeeper, Prod
 | `vouchers` | `number`, `type`, `status`, `departmentOrClient`, `demandeurName`, `totalAmount`, `advancePaid`, `balanceDue`, `createdBy`, `createdAt` |
 | `voucher_items` | `voucherId`, `productId`, `qtyRequested`, `qtyReturned`, `unitPrice`, `lineTotal`, `isReturnable` |
 | `cash_and_audit_ledger` | `voucherId`, `entryType`, `amount`, `qtyChange`, `reason`, `recordedBy`, `createdAt` |
+| `offline_allocations` | One per product/Storekeeper: `productId`, `userId`, `limitType`, `limitValue`, `allowance`, `used` |
+| `stock_events` | Immutable synchronized deltas: `eventId`, `productId`, `change`, `timestamp`, `userId`, `status`, `balanceAfter` |
+| `stock_event_reviews` | Boss review decision and note, keyed by stock event ID; any quantity correction also creates an audit-ledger entry |
+| `offline_allocation_audit` | Previous/new allowance, product, Storekeeper, Boss, and update time |
 
 Exit slip creation, stock changes, returns, and payments use server-side Firestore transactions. The server checks the signed-in user's role before it saves changes.
+
+## Offline stock and installable app
+
+The **Offline stock** page is available to Boss and Storekeeper accounts. A Storekeeper can record stock-in and stock-out deltas while offline; each event is written to IndexedDB with an event ID and timestamp, then synchronized in time order when connectivity returns. Event IDs make retries idempotent. Local stock metadata and the allocation snapshot are also stored in IndexedDB so a previously signed-in user can reopen the app offline. Keep the app open for immediate reconnection sync; supported browsers may also wake an open app through Background Sync. If no app window is open, the durable queue syncs the next time MANIFER is opened.
+
+The Boss assigns a fixed-unit or percentage allowance per product and Storekeeper. Allocations reserve stock from online exit slips, and each device blocks offline deductions that exceed its locally cached allowance. On sync, every accepted delta updates master stock and the audit ledger. If concurrent devices make stock negative or exceed a shared allocation, the event is retained and marked **Needs review** rather than discarded. The Boss can accept the recorded balance or set a corrected balance; the decision and any adjustment are recorded separately in the audit trail.
+
+An offline device cannot report newly queued events to the server until it reconnects. Bosses can see synchronized events and conflicts, and each Storekeeper can see the pending queue on their device. Queues are not deleted after sync.
+
+The PWA manifest and icons are in `public/`; `public/sw.js` caches the compiled app shell and static assets, provides the app shell for offline navigation, and announces updates. Chrome/Edge show an in-app **Install app** button when installation is available. iPhone/iPad users can follow the **Install** instructions in Safari (**Share → Add to Home Screen**). Installability and service workers require HTTPS, except on localhost.
+
+New server-only Firestore collections used by this feature are `offline_allocations`, `stock_events`, `stock_event_reviews`, and `offline_allocation_audit`. Browser Firestore rules deny direct writes to these collections; all allocation, sync, and review writes go through the authenticated `/api/manifer` endpoint.
+
+For a quick check, sign in while online, assign a Storekeeper a product allowance, open **Offline stock**, then switch the browser to offline mode and record deductions up to that allowance. Reconnect and verify the queue changes to synced and the inventory/audit ledger updates. On two devices, allocate stock and attempt concurrent deductions that exceed the master balance; the Boss should see the retained events under **Stock conflicts** and be able to review them. Verify the app shell by opening once online, switching offline, and reloading. On a deployed HTTPS site, check the browser's Application → Manifest panel for missing icon or manifest errors.
 
 ## Stock files
 

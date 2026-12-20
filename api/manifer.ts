@@ -50,7 +50,7 @@ function getServices() {
   return { auth: getAuth(app), db: getFirestore(app) }
 }
 
-function send(res: ApiResponse, status: number, body: { error?: string; ok?: boolean }): void {
+function send(res: ApiResponse, status: number, body: Record<string, unknown>): void {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.end(JSON.stringify(body))
@@ -142,8 +142,32 @@ function idValue(value: unknown, label: string): string {
   return stringValue(value, label, 150)
 }
 
+function documentIdValue(value: unknown, label: string): string {
+  const result = idValue(value, label)
+  if (result.includes('/')) throw new ApiError(`${label} ID is invalid.`)
+  return result
+}
+
 function moneyValue(value: number): number {
   return Math.round(value * 100) / 100
+}
+
+function quantityValue(value: number): number {
+  return Math.round(value * 1000) / 1000
+}
+
+function timestampValue(value: unknown): number {
+  if (!value || typeof value !== 'object' || !('toMillis' in value)) return 0
+  const toMillis = value.toMillis
+  return typeof toMillis === 'function' ? Number(toMillis.call(value)) : 0
+}
+
+async function reservedOfflineStock(transaction: Transaction, db: Firestore, productId: string): Promise<number> {
+  const allocations = await transaction.get(db.collection('offline_allocations').where('productId', '==', productId))
+  return allocations.docs.reduce((total, snapshot) => {
+    const data = snapshot.data()
+    return total + Math.max(0, Number(data.allowance || 0) - Number(data.used || 0))
+  }, 0)
 }
 
 async function issueVoucher(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<void> {
@@ -174,8 +198,12 @@ async function issueVoucher(actor: Actor, db: Firestore, body: Record<string, un
     if (!productSnapshot.exists) throw new ApiError('Product not found.')
     const product = productSnapshot.data() || {}
     const currentQty = Number(product.currentQty || 0)
-    const pendingStockRequest = type === 'INTERNAL_PRODUCTION' && currentQty < quantity
-    if (currentQty < quantity && !pendingStockRequest) throw new ApiError(`Not enough stock. ${product.name}: ${currentQty} ${product.unit} left.`)
+    const reservedQty = await reservedOfflineStock(transaction, db, productId)
+    const availableQty = Math.max(0, quantityValue(currentQty - reservedQty))
+    const pendingStockRequest = type === 'INTERNAL_PRODUCTION' && availableQty < quantity
+    if (availableQty < quantity && !pendingStockRequest) {
+      throw new ApiError(`Not enough unallocated stock. ${product.name}: ${availableQty} ${product.unit} available; ${reservedQty} ${product.unit} reserved for offline use.`)
+    }
     const unitPrice = type === 'EXTERNAL_SALE' ? Number(product.sellingPrice || 0) : Number(product.costPrice || 0)
     const total = pendingStockRequest ? 0 : moneyValue(quantity * unitPrice)
     const paid = type === 'EXTERNAL_SALE' ? Math.min(advance, total) : 0
@@ -192,7 +220,7 @@ async function issueVoucher(actor: Actor, db: Firestore, body: Record<string, un
       totalAmount: total,
       advancePaid: paid,
       balanceDue: balance,
-      stockAvailableAtRequest: pendingStockRequest ? currentQty : null,
+      stockAvailableAtRequest: pendingStockRequest ? availableQty : null,
       notes: type === 'INTERNAL_PRODUCTION' ? `Job: ${recipient}` : null,
       createdBy: actor.id,
       createdAt: FieldValue.serverTimestamp(),
@@ -223,6 +251,323 @@ async function issueVoucher(actor: Actor, db: Firestore, body: Record<string, un
         createdAt: FieldValue.serverTimestamp(),
       })
     }
+  })
+}
+
+type IncomingStockEvent = {
+  eventId: string
+  productId: string
+  change: number
+  timestamp: number
+  reason: string
+}
+
+async function syncStockEvent(actor: Actor, db: Firestore, event: IncomingStockEvent): Promise<Record<string, unknown>> {
+  requireRole(actor, ['storekeeper'])
+  const eventRef = db.collection('stock_events').doc(event.eventId)
+  const productRef = db.collection('products').doc(event.productId)
+  const allocationRef = db.collection('offline_allocations').doc(`${event.productId}_${actor.id}`)
+  const ledgerRef = db.collection('cash_and_audit_ledger').doc()
+  return db.runTransaction(async transaction => {
+    const [existingSnapshot, productSnapshot, allocationSnapshot] = await Promise.all([
+      transaction.get(eventRef),
+      transaction.get(productRef),
+      event.change < 0 ? transaction.get(allocationRef) : Promise.resolve(null),
+    ])
+    if (existingSnapshot.exists) {
+      const existing = existingSnapshot.data() || {}
+      return {
+        eventId: event.eventId,
+        status: existing.status === 'needs_review' ? 'needs_review' : 'synced',
+        balanceAfter: Number(existing.balanceAfter || 0),
+        allocationUsedAfter: Number(existing.allocationUsedAfter || 0),
+        message: 'This event was already synchronized.',
+      }
+    }
+    if (!productSnapshot.exists) return { eventId: event.eventId, status: 'blocked', message: 'Product no longer exists.' }
+    const product = productSnapshot.data() || {}
+    const currentQty = Number(product.currentQty || 0)
+    let allocationUsed = 0
+    let allowanceExceeded = false
+    if (event.change < 0) {
+      if (!allocationSnapshot?.exists) {
+        return { eventId: event.eventId, status: 'blocked', message: 'No offline allocation is set for this product.' }
+      }
+      const allocation = allocationSnapshot.data() || {}
+      allocationUsed = Number(allocation.used || 0)
+      allowanceExceeded = quantityValue(allocationUsed + Math.abs(event.change)) > Number(allocation.allowance || 0)
+    }
+    const balanceAfter = quantityValue(currentQty + event.change)
+    const status = balanceAfter < 0 || allowanceExceeded ? 'needs_review' : 'synced'
+    transaction.set(eventRef, {
+      ...event,
+      userId: actor.id,
+      userName: actor.fullName,
+      status,
+      balanceAfter,
+      allowanceExceeded,
+      allocationUsedAfter: event.change < 0 ? quantityValue(allocationUsed + Math.abs(event.change)) : null,
+      syncedAt: FieldValue.serverTimestamp(),
+    })
+    transaction.update(productRef, {
+      currentQty: balanceAfter,
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+    if (event.change < 0 && allocationSnapshot?.exists) {
+      transaction.update(allocationRef, { used: quantityValue(allocationUsed + Math.abs(event.change)) })
+    }
+    transaction.set(ledgerRef, {
+      entryType: 'STOCK_ADJUSTMENT',
+      amount: 0,
+      qtyChange: event.change,
+      reason: event.reason,
+      recordedBy: actor.id,
+      stockEventId: event.eventId,
+      createdAt: FieldValue.serverTimestamp(),
+    })
+    return {
+      eventId: event.eventId,
+      status,
+      balanceAfter,
+      allocationUsedAfter: event.change < 0 ? quantityValue(allocationUsed + Math.abs(event.change)) : undefined,
+      message: allowanceExceeded
+        ? 'The synced deduction exceeded the offline allocation and needs Boss review.'
+        : balanceAfter < 0
+          ? 'The synced deduction made stock negative and needs Boss review.'
+          : undefined,
+    }
+  })
+}
+
+async function syncStockEvents(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  requireRole(actor, ['storekeeper'])
+  if (!Array.isArray(body.events) || body.events.length === 0 || body.events.length > 100) {
+    throw new ApiError('Synchronize between 1 and 100 stock events at a time.')
+  }
+  const events = body.events.map((value, index): IncomingStockEvent => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ApiError(`Stock event ${index + 1} is invalid.`)
+    const row = value as Record<string, unknown>
+    const eventId = stringValue(row.eventId, 'Event ID', 120)
+    if (!/^[A-Za-z0-9_-]+$/.test(eventId)) throw new ApiError(`Stock event ${index + 1} has an invalid ID.`)
+    const rawChange = Number(row.change)
+    if (!Number.isFinite(rawChange) || rawChange === 0) throw new ApiError(`Stock event ${index + 1} must have a non-zero quantity change.`)
+    const change = quantityValue(rawChange)
+    if (change === 0) throw new ApiError(`Stock event ${index + 1} change must be at least 0.001 units.`)
+    const timestamp = Number(row.timestamp)
+    if (!Number.isFinite(timestamp) || timestamp <= 0) throw new ApiError(`Stock event ${index + 1} has an invalid timestamp.`)
+    return {
+      eventId,
+      productId: documentIdValue(row.productId, 'Product'),
+      change,
+      timestamp,
+      reason: stringValue(row.reason || 'Offline stock movement', 'Reason', 200),
+    }
+  }).sort((left, right) => left.timestamp - right.timestamp || left.eventId.localeCompare(right.eventId))
+  const results: Record<string, unknown>[] = []
+  for (const event of events) results.push(await syncStockEvent(actor, db, event))
+  return { results }
+}
+
+async function getOfflineState(actor: Actor, db: Firestore): Promise<Record<string, unknown>> {
+  const [products, allocations, team, conflicts, allocationHistory] = await Promise.all([
+    db.collection('products').get(),
+    actor.role === 'boss'
+      ? db.collection('offline_allocations').get()
+      : db.collection('offline_allocations').where('userId', '==', actor.id).get(),
+    actor.role === 'boss'
+      ? db.collection('users').get()
+      : Promise.resolve(null),
+    actor.role === 'boss'
+      ? db.collection('stock_events').where('status', '==', 'needs_review').limit(200).get()
+      : Promise.resolve(null),
+    actor.role === 'boss'
+      ? db.collection('offline_allocation_audit').orderBy('updatedAt', 'desc').limit(50).get()
+      : Promise.resolve(null),
+  ])
+  const conflictRows = conflicts?.docs || []
+  const reviews = conflictRows.length
+    ? await db.getAll(...conflictRows.map(snapshot => db.collection('stock_event_reviews').doc(snapshot.id)))
+    : []
+  const reviewById = new Map(reviews.map(snapshot => [snapshot.id, snapshot.data() || {}]))
+  const productNames = new Map(products.docs.map(snapshot => [snapshot.id, String(snapshot.data().name || '')]))
+  const userNames = new Map((team?.docs || []).map(snapshot => [snapshot.id, String(snapshot.data().fullName || '')]))
+  return {
+    products: products.docs.map(snapshot => {
+      const row = snapshot.data()
+      return {
+        id: snapshot.id,
+        name: String(row.name || ''),
+        sku: String(row.sku || ''),
+        category: String(row.category || ''),
+        unit: String(row.unit || 'pieces'),
+        qty: Number(row.currentQty || 0),
+        threshold: Number(row.minThreshold || 0),
+        cost: Number(row.costPrice || 0),
+        price: Number(row.sellingPrice || 0),
+        color: 'cyan',
+        updatedAt: timestampValue(row.updatedAt),
+      }
+    }),
+    allocations: allocations.docs.map(snapshot => {
+      const row = snapshot.data()
+      return {
+        productId: String(row.productId || ''),
+        userId: String(row.userId || ''),
+        limitType: row.limitType === 'percentage' ? 'percentage' : 'fixed',
+        limitValue: Number(row.limitValue || 0),
+        allowance: Number(row.allowance || 0),
+        used: Number(row.used || 0),
+      }
+    }),
+    team: (team?.docs || []).map(snapshot => ({
+      id: snapshot.id,
+      fullName: String(snapshot.data().fullName || ''),
+      role: roleValue(snapshot.data().role),
+    })),
+    conflicts: conflictRows.map(snapshot => {
+      const row = snapshot.data()
+      const review = reviewById.get(snapshot.id)
+      return {
+        eventId: snapshot.id,
+        productId: String(row.productId || ''),
+        productName: productNames.get(String(row.productId || '')) || 'Unknown product',
+        userId: String(row.userId || ''),
+        userName: String(row.userName || userNames.get(String(row.userId || '')) || 'Unknown user'),
+        change: Number(row.change || 0),
+        balanceAfter: Number(row.balanceAfter || 0),
+        reason: String(row.reason || ''),
+        reviewed: Boolean(review),
+        reviewNote: review ? String(review.note || '') : undefined,
+      }
+    }),
+    allocationHistory: (allocationHistory?.docs || []).map(snapshot => {
+      const row = snapshot.data()
+      return {
+        id: snapshot.id,
+        productId: String(row.productId || ''),
+        userId: String(row.userId || ''),
+        updatedBy: String(row.updatedBy || ''),
+        limitType: row.limitType === 'percentage' ? 'percentage' : 'fixed',
+        limitValue: Number(row.limitValue || 0),
+        allowance: Number(row.allowance || 0),
+        previousAllowance: Number(row.previousAllowance || 0),
+        updatedAt: Number(row.updatedAt || 0),
+      }
+    }),
+  }
+}
+
+async function setOfflineAllocation(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<void> {
+  requireRole(actor, ['boss'])
+  const productId = documentIdValue(body.productId, 'Product')
+  const userId = documentIdValue(body.userId, 'User')
+  const limitType = body.limitType
+  if (limitType !== 'fixed' && limitType !== 'percentage') throw new ApiError('Choose a fixed or percentage limit.')
+  const limitValue = numberValue(body.limitValue, 'Offline limit')
+  if (limitType === 'percentage' && limitValue > 100) throw new ApiError('Percentage limit cannot be more than 100%.')
+  const productRef = db.collection('products').doc(productId)
+  const userRef = db.collection('users').doc(userId)
+  const allocationRef = db.collection('offline_allocations').doc(`${productId}_${userId}`)
+  const auditRef = db.collection('offline_allocation_audit').doc()
+  await db.runTransaction(async transaction => {
+    const [productSnapshot, userSnapshot, allocationSnapshot, otherAllocations] = await Promise.all([
+      transaction.get(productRef),
+      transaction.get(userRef),
+      transaction.get(allocationRef),
+      transaction.get(db.collection('offline_allocations').where('productId', '==', productId)),
+    ])
+    if (!productSnapshot.exists) throw new ApiError('Product not found.')
+    if (!userSnapshot.exists || userSnapshot.data()?.role !== 'storekeeper') {
+      throw new ApiError('Offline stock allocations can only be assigned to a Storekeeper.')
+    }
+    const currentQty = Number(productSnapshot.data()?.currentQty || 0)
+    const oldAllocation = allocationSnapshot.data() || {}
+    const used = Number(oldAllocation.used || 0)
+    const otherReserved = otherAllocations.docs
+      .filter(snapshot => snapshot.id !== allocationRef.id)
+      .reduce((total, snapshot) => {
+        const row = snapshot.data()
+        return total + Math.max(0, Number(row.allowance || 0) - Number(row.used || 0))
+      }, 0)
+    const requested = limitType === 'fixed' ? limitValue : quantityValue(currentQty * limitValue / 100)
+    const remaining = quantityValue(requested - used)
+    const availableForAllocation = Math.max(0, quantityValue(currentQty - otherReserved))
+    if (requested < used) throw new ApiError(`This Storekeeper has already used ${used} units; the allowance cannot be reduced below that amount.`)
+    if (remaining > availableForAllocation) {
+      throw new ApiError(`Only ${availableForAllocation} ${productSnapshot.data()?.unit || 'units'} remain available to allocate.`)
+    }
+    transaction.set(allocationRef, {
+      productId,
+      userId,
+      limitType,
+      limitValue,
+      allowance: quantityValue(requested),
+      used,
+      updatedBy: actor.id,
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+    transaction.create(auditRef, {
+      productId,
+      userId,
+      updatedBy: actor.id,
+      limitType,
+      limitValue,
+      allowance: quantityValue(requested),
+      previousAllowance: Number(oldAllocation.allowance || 0),
+      updatedAt: Date.now(),
+    })
+  })
+}
+
+async function resolveStockConflict(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<void> {
+  requireRole(actor, ['boss'])
+  const eventId = documentIdValue(body.eventId, 'Stock event')
+  const decision = body.decision
+  if (decision !== 'accept' && decision !== 'override') throw new ApiError('Choose accept or override.')
+  const eventRef = db.collection('stock_events').doc(eventId)
+  const reviewRef = db.collection('stock_event_reviews').doc(eventId)
+  const ledgerRef = db.collection('cash_and_audit_ledger').doc()
+  const note = stringValue(body.note, 'Review note', 200)
+  await db.runTransaction(async transaction => {
+    const [eventSnapshot, reviewSnapshot] = await Promise.all([
+      transaction.get(eventRef),
+      transaction.get(reviewRef),
+    ])
+    if (!eventSnapshot.exists || eventSnapshot.data()?.status !== 'needs_review') {
+      throw new ApiError('This stock conflict is no longer available for review.')
+    }
+    if (reviewSnapshot.exists) throw new ApiError('This stock conflict has already been reviewed.')
+    const event = eventSnapshot.data() || {}
+    let adjustment = 0
+    let productRef
+    let productSnapshot
+    if (decision === 'override') {
+      const targetBalance = numberValue(body.balance, 'Corrected stock balance')
+      productRef = db.collection('products').doc(String(event.productId || ''))
+      productSnapshot = await transaction.get(productRef)
+      if (!productSnapshot.exists) throw new ApiError('Product no longer exists.')
+      adjustment = quantityValue(targetBalance - Number(productSnapshot.data()?.currentQty || 0))
+    }
+    if (productRef && productSnapshot && adjustment !== 0) {
+      transaction.update(productRef, { currentQty: quantityValue(Number(productSnapshot.data()?.currentQty || 0) + adjustment), updatedAt: FieldValue.serverTimestamp() })
+      transaction.set(ledgerRef, {
+        entryType: 'STOCK_ADJUSTMENT',
+        amount: 0,
+        qtyChange: adjustment,
+        reason: `Boss conflict override: ${note}`,
+        recordedBy: actor.id,
+        stockEventId: eventId,
+        createdAt: FieldValue.serverTimestamp(),
+      })
+    }
+    transaction.create(reviewRef, {
+      eventId,
+      decision,
+      note,
+      adjustment,
+      reviewedBy: actor.id,
+      createdAt: FieldValue.serverTimestamp(),
+    })
   })
 }
 
@@ -558,8 +903,12 @@ async function createUser(actor: Actor, services: ReturnType<typeof getServices>
   }
 }
 
-async function runAction(actor: Actor, services: ReturnType<typeof getServices>, body: Record<string, unknown>): Promise<void> {
+async function runAction(actor: Actor, services: ReturnType<typeof getServices>, body: Record<string, unknown>): Promise<void | Record<string, unknown>> {
   const action = body.action
+  if (action === 'getOfflineState') return getOfflineState(actor, services.db)
+  if (action === 'syncStockEvents') return syncStockEvents(actor, services.db, body)
+  if (action === 'setOfflineAllocation') return setOfflineAllocation(actor, services.db, body)
+  if (action === 'resolveStockConflict') return resolveStockConflict(actor, services.db, body)
   if (action === 'issueVoucher') return issueVoucher(actor, services.db, body)
   if (action === 'receiveStock') return receiveStock(actor, services.db, body)
   if (action === 'confirmReturn') return confirmReturn(actor, services.db, body)
@@ -579,8 +928,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
   try {
     const body = await readJson(req)
     const { actor, services } = await requireActor(req)
-    await runAction(actor, services, body)
-    send(res, 200, { ok: true })
+    const result = await runAction(actor, services, body)
+    send(res, 200, { ok: true, ...(result || {}) })
   } catch (error) {
     const status = error instanceof ApiError ? error.status : 500
     const message = error instanceof Error ? error.message : 'The server could not complete this action.'

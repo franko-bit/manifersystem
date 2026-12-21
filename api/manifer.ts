@@ -14,13 +14,23 @@ type ApiResponse = {
   end: (body?: string) => void
 }
 
-type Role = 'boss' | 'storekeeper' | 'production' | 'sales'
+type Role = 'boss' | 'storekeeper' | 'production'
 type Actor = { id: string; role: Role; fullName: string }
 
 class ApiError extends Error {
   constructor(message: string, readonly status: number = 400) {
     super(message)
   }
+}
+
+function offlineAllowancePercent(): number {
+  const configured = process.env.OFFLINE_STOCK_LIMIT_PERCENT
+  if (configured === undefined || configured.trim() === '') return 60
+  const percent = Number(configured)
+  if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+    throw new ApiError('OFFLINE_STOCK_LIMIT_PERCENT must be a number from 0 to 100.', 500)
+  }
+  return percent
 }
 
 function getServices() {
@@ -106,7 +116,16 @@ function numberValue(value: unknown, label: string, minimum = 0): number {
 }
 
 function roleValue(value: unknown): Role {
-  if (value === 'boss' || value === 'storekeeper' || value === 'production' || value === 'sales') return value
+  if (value === 'boss' || value === 'storekeeper' || value === 'production') return value
+  throw new ApiError('Choose a valid MANIFER role.')
+}
+
+function existingRoleValue(value: unknown): Role {
+  if (typeof value !== 'string') return roleValue(value)
+  const normalized = value.trim().toLowerCase().replace(/[\s_-]+/g, ' ')
+  if (normalized === 'boss') return 'boss'
+  if (['storekeeper', 'stockkeeper', 'stokekeeper', 'sales'].includes(normalized)) return 'storekeeper'
+  if (['production', 'production lead', 'manager', 'manager (production lead)'].includes(normalized)) return 'production'
   throw new ApiError('Choose a valid MANIFER role.')
 }
 
@@ -126,9 +145,11 @@ async function requireActor(req: ApiRequest): Promise<{ actor: Actor; services: 
   const profile = await services.db.collection('users').doc(decoded.uid).get()
   const data = profile.data()
   if (!profile.exists || !data) throw new ApiError('Your MANIFER role is not set up. Ask the Boss.', 403)
+  const role = existingRoleValue(data.role)
+  if (data.role !== role) await profile.ref.update({ role })
   const actor: Actor = {
     id: decoded.uid,
-    role: roleValue(data.role),
+    role,
     fullName: typeof data.fullName === 'string' ? data.fullName : '',
   }
   return { actor, services }
@@ -174,7 +195,7 @@ async function issueVoucher(actor: Actor, db: Firestore, body: Record<string, un
   const type = body.type
   if (type !== 'INTERNAL_PRODUCTION' && type !== 'EXTERNAL_SALE') throw new ApiError('Choose a valid slip type.')
   if (type === 'INTERNAL_PRODUCTION') requireRole(actor, ['storekeeper', 'production'])
-  else requireRole(actor, ['storekeeper', 'sales'])
+  else requireRole(actor, ['storekeeper'])
 
   const productId = idValue(body.productId, 'Product')
   const quantity = numberValue(body.quantity, 'Quantity', 0.000001)
@@ -291,7 +312,7 @@ async function syncStockEvent(actor: Actor, db: Firestore, event: IncomingStockE
     let allowanceExceeded = false
     if (event.change < 0) {
       if (!allocationSnapshot?.exists) {
-        return { eventId: event.eventId, status: 'blocked', message: 'No offline allocation is set for this product.' }
+        return { eventId: event.eventId, status: 'blocked', message: 'No offline allocation was prepared for this product. Reconnect and refresh stock before selling offline.' }
       }
       const allocation = allocationSnapshot.data() || {}
       allocationUsed = Number(allocation.used || 0)
@@ -313,8 +334,12 @@ async function syncStockEvent(actor: Actor, db: Firestore, event: IncomingStockE
       currentQty: balanceAfter,
       updatedAt: FieldValue.serverTimestamp(),
     })
-    if (event.change < 0 && allocationSnapshot?.exists) {
-      transaction.update(allocationRef, { used: quantityValue(allocationUsed + Math.abs(event.change)) })
+    if (event.change < 0) {
+      if (allocationSnapshot?.exists) {
+        transaction.update(allocationRef, { used: quantityValue(allocationUsed + Math.abs(event.change)) })
+      } else {
+        transaction.update(allocationRef, { used: quantityValue(Math.abs(event.change)) })
+      }
     }
     transaction.set(ledgerRef, {
       entryType: 'STOCK_ADJUSTMENT',
@@ -322,6 +347,10 @@ async function syncStockEvent(actor: Actor, db: Firestore, event: IncomingStockE
       qtyChange: event.change,
       reason: event.reason,
       recordedBy: actor.id,
+      recordedByName: actor.fullName,
+      productId: event.productId,
+      productName: String(product.name || ''),
+      unit: String(product.unit || 'pieces'),
       stockEventId: event.eventId,
       createdAt: FieldValue.serverTimestamp(),
     })
@@ -331,9 +360,9 @@ async function syncStockEvent(actor: Actor, db: Firestore, event: IncomingStockE
       balanceAfter,
       allocationUsedAfter: event.change < 0 ? quantityValue(allocationUsed + Math.abs(event.change)) : undefined,
       message: allowanceExceeded
-        ? 'The synced deduction exceeded the offline allocation and needs Boss review.'
+        ? 'The synced deduction exceeded the offline allocation and needs Storekeeper review.'
         : balanceAfter < 0
-          ? 'The synced deduction made stock negative and needs Boss review.'
+          ? 'The synced deduction made stock negative and needs Storekeeper review.'
           : undefined,
     }
   })
@@ -369,20 +398,56 @@ async function syncStockEvents(actor: Actor, db: Firestore, body: Record<string,
 }
 
 async function getOfflineState(actor: Actor, db: Firestore): Promise<Record<string, unknown>> {
-  const [products, allocations, team, conflicts, allocationHistory] = await Promise.all([
+  requireRole(actor, ['boss', 'storekeeper'])
+  const percent = offlineAllowancePercent()
+  const [products, team] = await Promise.all([
     db.collection('products').get(),
-    actor.role === 'boss'
-      ? db.collection('offline_allocations').get()
-      : db.collection('offline_allocations').where('userId', '==', actor.id).get(),
-    actor.role === 'boss'
-      ? db.collection('users').get()
-      : Promise.resolve(null),
-    actor.role === 'boss'
-      ? db.collection('stock_events').where('status', '==', 'needs_review').limit(200).get()
-      : Promise.resolve(null),
-    actor.role === 'boss'
-      ? db.collection('offline_allocation_audit').orderBy('updatedAt', 'desc').limit(50).get()
-      : Promise.resolve(null),
+    db.collection('users').where('role', '==', 'storekeeper').get(),
+  ])
+  if (actor.role === 'storekeeper') await Promise.all(products.docs.map(async productSnapshot => {
+    const productId = productSnapshot.id
+    const allocationRef = db.collection('offline_allocations').doc(`${productId}_${actor.id}`)
+    await db.runTransaction(async transaction => {
+      const [product, allocation, otherAllocations] = await Promise.all([
+        transaction.get(db.collection('products').doc(productId)),
+        transaction.get(allocationRef),
+        transaction.get(db.collection('offline_allocations').where('productId', '==', productId)),
+      ])
+      if (!product.exists) return
+      const currentQty = Number(product.data()?.currentQty || 0)
+      const used = Number(allocation.data()?.used || 0)
+      const otherReserved = otherAllocations.docs
+        .filter(snapshot => snapshot.id !== allocationRef.id)
+        .reduce((total, snapshot) => total + Math.max(0, Number(snapshot.data().allowance || 0) - Number(snapshot.data().used || 0)), 0)
+      const automaticAllowance = quantityValue(Math.min(
+        currentQty * percent / 100,
+        Math.max(0, currentQty - otherReserved),
+      ))
+      const previous = allocation.data() || {}
+      const previousAllowance = Number(previous.allowance || 0)
+      const exhausted = allocation.exists && previousAllowance > 0 && used >= previousAllowance
+      const nextUsed = exhausted ? 0 : used
+      const sameBusinessSetting = previous.limitType === 'percentage' && Number(previous.limitValue) === percent
+      if (allocation.exists && sameBusinessSetting && !exhausted) return
+      const nextAllowance = sameBusinessSetting && exhausted
+        ? automaticAllowance
+        : Math.max(nextUsed, automaticAllowance)
+      transaction.set(allocationRef, {
+        productId,
+        userId: actor.id,
+        limitType: 'percentage',
+        limitValue: percent,
+        allowance: nextAllowance,
+        used: nextUsed,
+        updatedBy: 'system',
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
+    })
+  }))
+  const [currentAllocations, conflicts, allocationHistory] = await Promise.all([
+    db.collection('offline_allocations').get(),
+    actor.role === 'storekeeper' ? db.collection('stock_events').where('status', '==', 'needs_review').get() : Promise.resolve(null),
+    actor.role === 'storekeeper' ? db.collection('offline_allocation_audit').orderBy('updatedAt', 'desc').limit(50).get() : Promise.resolve(null),
   ])
   const conflictRows = conflicts?.docs || []
   const reviews = conflictRows.length
@@ -390,8 +455,9 @@ async function getOfflineState(actor: Actor, db: Firestore): Promise<Record<stri
     : []
   const reviewById = new Map(reviews.map(snapshot => [snapshot.id, snapshot.data() || {}]))
   const productNames = new Map(products.docs.map(snapshot => [snapshot.id, String(snapshot.data().name || '')]))
-  const userNames = new Map((team?.docs || []).map(snapshot => [snapshot.id, String(snapshot.data().fullName || '')]))
+  const userNames = new Map(team.docs.map(snapshot => [snapshot.id, String(snapshot.data().fullName || '')]))
   return {
+    offlineAllowancePercent: percent,
     products: products.docs.map(snapshot => {
       const row = snapshot.data()
       return {
@@ -408,7 +474,7 @@ async function getOfflineState(actor: Actor, db: Firestore): Promise<Record<stri
         updatedAt: timestampValue(row.updatedAt),
       }
     }),
-    allocations: allocations.docs.map(snapshot => {
+    allocations: currentAllocations.docs.map(snapshot => {
       const row = snapshot.data()
       return {
         productId: String(row.productId || ''),
@@ -419,12 +485,12 @@ async function getOfflineState(actor: Actor, db: Firestore): Promise<Record<stri
         used: Number(row.used || 0),
       }
     }),
-    team: (team?.docs || []).map(snapshot => ({
+    team: team.docs.map(snapshot => ({
       id: snapshot.id,
       fullName: String(snapshot.data().fullName || ''),
-      role: roleValue(snapshot.data().role),
+      role: existingRoleValue(snapshot.data().role),
     })),
-    conflicts: conflictRows.map(snapshot => {
+    conflicts: actor.role === 'storekeeper' ? conflictRows.map(snapshot => {
       const row = snapshot.data()
       const review = reviewById.get(snapshot.id)
       return {
@@ -439,88 +505,29 @@ async function getOfflineState(actor: Actor, db: Firestore): Promise<Record<stri
         reviewed: Boolean(review),
         reviewNote: review ? String(review.note || '') : undefined,
       }
-    }),
-    allocationHistory: (allocationHistory?.docs || []).map(snapshot => {
-      const row = snapshot.data()
-      return {
-        id: snapshot.id,
-        productId: String(row.productId || ''),
-        userId: String(row.userId || ''),
-        updatedBy: String(row.updatedBy || ''),
-        limitType: row.limitType === 'percentage' ? 'percentage' : 'fixed',
-        limitValue: Number(row.limitValue || 0),
-        allowance: Number(row.allowance || 0),
-        previousAllowance: Number(row.previousAllowance || 0),
-        updatedAt: Number(row.updatedAt || 0),
-      }
-    }),
+    }) : [],
+    allocationHistory: (allocationHistory?.docs || [])
+      .sort((left, right) => Number(right.data().updatedAt || 0) - Number(left.data().updatedAt || 0))
+      .slice(0, 50)
+      .map(snapshot => {
+        const row = snapshot.data()
+        return {
+          id: snapshot.id,
+          productId: String(row.productId || ''),
+          userId: String(row.userId || ''),
+          updatedBy: String(row.updatedBy || ''),
+          limitType: row.limitType === 'percentage' ? 'percentage' : 'fixed',
+          limitValue: Number(row.limitValue || 0),
+          allowance: Number(row.allowance || 0),
+          previousAllowance: Number(row.previousAllowance || 0),
+          updatedAt: Number(row.updatedAt || 0),
+        }
+      }),
   }
 }
 
-async function setOfflineAllocation(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<void> {
-  requireRole(actor, ['boss'])
-  const productId = documentIdValue(body.productId, 'Product')
-  const userId = documentIdValue(body.userId, 'User')
-  const limitType = body.limitType
-  if (limitType !== 'fixed' && limitType !== 'percentage') throw new ApiError('Choose a fixed or percentage limit.')
-  const limitValue = numberValue(body.limitValue, 'Offline limit')
-  if (limitType === 'percentage' && limitValue > 100) throw new ApiError('Percentage limit cannot be more than 100%.')
-  const productRef = db.collection('products').doc(productId)
-  const userRef = db.collection('users').doc(userId)
-  const allocationRef = db.collection('offline_allocations').doc(`${productId}_${userId}`)
-  const auditRef = db.collection('offline_allocation_audit').doc()
-  await db.runTransaction(async transaction => {
-    const [productSnapshot, userSnapshot, allocationSnapshot, otherAllocations] = await Promise.all([
-      transaction.get(productRef),
-      transaction.get(userRef),
-      transaction.get(allocationRef),
-      transaction.get(db.collection('offline_allocations').where('productId', '==', productId)),
-    ])
-    if (!productSnapshot.exists) throw new ApiError('Product not found.')
-    if (!userSnapshot.exists || userSnapshot.data()?.role !== 'storekeeper') {
-      throw new ApiError('Offline stock allocations can only be assigned to a Storekeeper.')
-    }
-    const currentQty = Number(productSnapshot.data()?.currentQty || 0)
-    const oldAllocation = allocationSnapshot.data() || {}
-    const used = Number(oldAllocation.used || 0)
-    const otherReserved = otherAllocations.docs
-      .filter(snapshot => snapshot.id !== allocationRef.id)
-      .reduce((total, snapshot) => {
-        const row = snapshot.data()
-        return total + Math.max(0, Number(row.allowance || 0) - Number(row.used || 0))
-      }, 0)
-    const requested = limitType === 'fixed' ? limitValue : quantityValue(currentQty * limitValue / 100)
-    const remaining = quantityValue(requested - used)
-    const availableForAllocation = Math.max(0, quantityValue(currentQty - otherReserved))
-    if (requested < used) throw new ApiError(`This Storekeeper has already used ${used} units; the allowance cannot be reduced below that amount.`)
-    if (remaining > availableForAllocation) {
-      throw new ApiError(`Only ${availableForAllocation} ${productSnapshot.data()?.unit || 'units'} remain available to allocate.`)
-    }
-    transaction.set(allocationRef, {
-      productId,
-      userId,
-      limitType,
-      limitValue,
-      allowance: quantityValue(requested),
-      used,
-      updatedBy: actor.id,
-      updatedAt: FieldValue.serverTimestamp(),
-    })
-    transaction.create(auditRef, {
-      productId,
-      userId,
-      updatedBy: actor.id,
-      limitType,
-      limitValue,
-      allowance: quantityValue(requested),
-      previousAllowance: Number(oldAllocation.allowance || 0),
-      updatedAt: Date.now(),
-    })
-  })
-}
-
 async function resolveStockConflict(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<void> {
-  requireRole(actor, ['boss'])
+  requireRole(actor, ['storekeeper'])
   const eventId = documentIdValue(body.eventId, 'Stock event')
   const decision = body.decision
   if (decision !== 'accept' && decision !== 'override') throw new ApiError('Choose accept or override.')
@@ -693,7 +700,7 @@ async function confirmReturn(actor: Actor, db: Firestore, body: Record<string, u
 }
 
 async function settleVoucher(actor: Actor, db: Firestore, body: Record<string, unknown>): Promise<void> {
-  requireRole(actor, ['storekeeper', 'sales'])
+  requireRole(actor, ['storekeeper'])
   const voucherId = idValue(body.voucherId, 'Slip')
   const amount = numberValue(body.amount, 'Payment', 0.000001)
   const reason = stringValue(body.reason || 'Balance settlement', 'Payment reason', 200)
@@ -907,7 +914,6 @@ async function runAction(actor: Actor, services: ReturnType<typeof getServices>,
   const action = body.action
   if (action === 'getOfflineState') return getOfflineState(actor, services.db)
   if (action === 'syncStockEvents') return syncStockEvents(actor, services.db, body)
-  if (action === 'setOfflineAllocation') return setOfflineAllocation(actor, services.db, body)
   if (action === 'resolveStockConflict') return resolveStockConflict(actor, services.db, body)
   if (action === 'issueVoucher') return issueVoucher(actor, services.db, body)
   if (action === 'receiveStock') return receiveStock(actor, services.db, body)

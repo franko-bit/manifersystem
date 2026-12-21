@@ -22,7 +22,6 @@ const navItems = [
   { label: 'Inventory', icon: Boxes },
   { label: 'Stock In', icon: ArrowDownLeft },
   { label: 'Stock Out', icon: ClipboardList },
-  { label: 'Returns', icon: ArrowLeftRight },
   { label: 'Cash records', icon: CreditCard },
   { label: 'Reports', icon: FileSpreadsheet },
   { label: 'Offline stock', icon: Boxes },
@@ -31,19 +30,18 @@ const navItems = [
 const roleLabels: Record<UserProfile['role'], string> = {
   boss: 'Boss',
   storekeeper: 'Storekeeper',
-  production: 'Production Lead',
-  sales: 'Sales',
+  production: 'Manager (Production Lead)',
 }
 
 const roleResponsibilities: { role: UserProfile['role']; access: string; responsibilities: string[] }[] = [
   {
     role: 'boss',
-    access: 'View operations; manage offline access and conflicts',
+    access: 'View operations and review reports',
     responsibilities: [
       'Check stock, prices, low-stock warnings, and reports.',
       'Review exit slips and cash records.',
-      'Follow up on unpaid bills and items due back.',
-      'Set offline stock allocations and resolve negative-stock conflicts.',
+      'Follow up on unpaid bills.',
+      'View read-only offline stock and allowance figures.',
     ],
   },
   {
@@ -52,28 +50,20 @@ const roleResponsibilities: { role: UserProfile['role']; access: string; respons
     responsibilities: [
       'Add and update products. Upload stock from a CSV file.',
       'Receive new stock, set prices, and record supplier payments.',
-      'Make exit slips for teams and customers. Record returns and customer payments.',
+      'Make exit slips for teams and customers. Record customer payments.',
       'Keep stock counts correct and report damaged or missing items.',
-      'Record stock movements offline within the allowance; synced history cannot be changed or deleted.',
+      'Prepare automatic offline allowances while online, record offline stock movements, and review stock conflicts.',
+      'Synced history cannot be changed or deleted.',
     ],
   },
   {
     role: 'production',
-    access: 'Manage the Production team',
+    access: 'Manage production work',
     responsibilities: [
       'Plan production jobs with the team and check what materials they need.',
       'Check stock and make internal exit slips for jobs.',
       'Give clear job names and material amounts.',
       'Cannot add users or give people roles. Only the Boss can do this.',
-    ],
-  },
-  {
-    role: 'sales',
-    access: 'Help customers buy stock',
-    responsibilities: [
-      'Check what is in stock and the prices.',
-      'Make customer exit slips and record deposits.',
-      'Track bills customers still need to pay and record later payments.',
     ],
   },
 ]
@@ -211,8 +201,6 @@ function App() {
   const [stockConflictCount, setStockConflictCount] = useState(0)
   const [installPrompt, setInstallPrompt] = useState<(Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null>(null)
   const [iosInstallGuide, setIosInstallGuide] = useState(false)
-  const [updateAvailable, setUpdateAvailable] = useState(false)
-  const reloadAfterUpdate = useRef(false)
   const previousProducts = useRef(new Map<string, ProductStockState>())
   const hasInitialProducts = useRef(false)
 
@@ -238,26 +226,10 @@ function App() {
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return
     let active = true
-    const handleControllerChange = () => {
-      if (reloadAfterUpdate.current) window.location.reload()
-    }
-    navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange)
-    void navigator.serviceWorker.register('/sw.js').then(registration => {
-      if (!active) return
-      if (registration.waiting && navigator.serviceWorker.controller) setUpdateAvailable(true)
-      registration.addEventListener('updatefound', () => {
-        const worker = registration.installing
-        worker?.addEventListener('statechange', () => {
-          if (worker.state === 'installed' && navigator.serviceWorker.controller) setUpdateAvailable(true)
-        })
-      })
-    }).catch(error => {
+    void navigator.serviceWorker.register('/sw.js').catch(error => {
       if (active) setNotice(`Offline app setup failed: ${errorText(error)}`)
     })
-    return () => {
-      active = false
-      navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange)
-    }
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
@@ -420,6 +392,12 @@ function App() {
     setLedger(data.ledger)
   }
 
+  const refreshAfterStockSync = useCallback(() => {
+    void refreshWorkspace().catch(error => {
+      setNotice(`Stock synced, but the Stock Out figures could not refresh: ${errorText(error)}`)
+    })
+  }, [client, session])
+
   async function performWrite(
     action: () => Promise<void>,
     successMessage: string,
@@ -451,7 +429,7 @@ function App() {
     const recipient = String(formData.get('recipient') || '').trim()
     const internal = formData.get('type') === 'internal'
     const price = internal ? selected.cost : selected.price
-    if (profile.role === 'boss' || (internal && profile.role === 'sales') || (!internal && profile.role === 'production')) {
+    if (profile.role === 'boss' || (!internal && profile.role === 'production')) {
       setNotice('You cannot make this exit slip.')
       return
     }
@@ -474,31 +452,16 @@ function App() {
         productId: selected.id,
         quantity,
         advance: internal ? 0 : advance,
-        returnable: formData.get('returnable') === 'on',
       }),
       internal ? 'Internal production request created. Review its status and notify the responsible person.' : 'Exit slip saved. Stock updated.',
       () => setShowVoucher(false),
     )
   }
 
-  function confirmReturn(voucherId: string): void {
-    if (!client || profile?.role !== 'storekeeper') return
-    const voucher = vouchers.find(item => item.id === voucherId)
-    if (!voucher?.returnItemId || voucher.returnQuantity <= 0) return
-    void performWrite(
-      async () => await callFirebaseApi('confirmReturn', {
-        itemId: voucher.returnItemId,
-        quantity: voucher.returnQuantity,
-        reason: 'Return confirmed by storekeeper',
-      }),
-      `${voucher.returnQuantity} ${voucher.unit} of ${voucher.product} added back to stock.`,
-    )
-  }
-
   function settleVoucher(formData: FormData): void {
     if (!client || !profile || !payingVoucher) return
-    if (profile.role !== 'storekeeper' && profile.role !== 'sales') {
-      setNotice('Only Sales or Storekeeper can record customer payments.')
+    if (profile.role !== 'storekeeper') {
+      setNotice('Only the Storekeeper can record customer payments.')
       return
     }
     const amount = Number(formData.get('amount'))
@@ -649,9 +612,8 @@ function App() {
 
   const visibleNav = navItems.filter(item => {
     if (item.label === 'Stock In' && (demoProfile || viewProfile.role !== 'storekeeper')) return false
-    if (item.label === 'Returns' && viewProfile.role !== 'storekeeper' && viewProfile.role !== 'boss') return false
     if (item.label === 'Cash records' && viewProfile.role !== 'boss' && viewProfile.role !== 'storekeeper') return false
-    if (item.label === 'Offline stock' && viewProfile.role !== 'boss' && viewProfile.role !== 'storekeeper') return false
+    if (item.label === 'Offline stock' && viewProfile.role !== 'storekeeper' && viewProfile.role !== 'boss') return false
     return true
   })
   const canIssue = !demoProfile && viewProfile.role !== 'boss'
@@ -722,11 +684,7 @@ function App() {
           <div className="topbar-right">
             <div className={`live-status ${online ? '' : 'offline'}`}><span /> {demoProfile ? 'Demo view' : stockSyncing ? 'Syncing…' : online ? `Online · ${pendingStockCount} pending` : `Offline · ${pendingStockCount} pending`}</div>
             {!demoProfile && !online && <span className="offline-indicator"><span /> Offline</span>}
-            {!demoProfile && updateAvailable && <button className="button button-secondary install-button" onClick={() => {
-              reloadAfterUpdate.current = true
-              navigator.serviceWorker.controller?.postMessage({ type: 'SKIP_WAITING' })
-            }}>Update ready</button>}
-            {!demoProfile && viewProfile.role === 'boss' && stockConflictCount > 0 && <button className="button button-review-conflicts" onClick={() => setActivePage('Offline stock')}>{stockConflictCount} stock conflict{stockConflictCount === 1 ? '' : 's'}</button>}
+            {!demoProfile && viewProfile.role === 'storekeeper' && stockConflictCount > 0 && <button className="button button-review-conflicts" onClick={() => setActivePage('Offline stock')}>{stockConflictCount} stock conflict{stockConflictCount === 1 ? '' : 's'}</button>}
             {!demoProfile && !isStandalone && !installPrompt && isIosDevice && <button className="button button-secondary install-button" onClick={() => setIosInstallGuide(true)}><Download size={14} /> Install</button>}
             {!demoProfile && installPrompt && <button className="button button-secondary install-button" onClick={() => {
               const prompt = installPrompt
@@ -749,12 +707,11 @@ function App() {
           {activePage === 'Overview' && <Dashboard products={viewProducts} vouchers={viewVouchers} ledger={viewLedger} lowStock={lowStock} onNavigate={setActivePage} onCreate={() => setShowVoucher(true)} canCreate={canIssue} isDemo={Boolean(demoProfile)} />}
           {activePage === 'Inventory' && <Inventory products={viewProducts.filter(product => `${product.name} ${product.sku} ${product.category}`.toLowerCase().includes(query.toLowerCase()))} query={query} setQuery={setQuery} onAdd={() => { setEditingProduct(null); setShowProduct(true) }} onEdit={product => { setEditingProduct(product); setShowProduct(true) }} onImport={file => { void importProducts(file) }} canManage={canManageProducts} />}
           {activePage === 'Stock In' && !demoProfile && viewProfile.role === 'storekeeper' && <StockIn products={viewProducts} onSubmit={receiveStock} saving={saving} />}
-          {activePage === 'Stock Out' && <VoucherList vouchers={viewVouchers} onCreate={type => { setInitialVoucherType(type || null); setShowVoucher(true) }} onSettle={setPayingVoucher} canCreate={canIssue} canSettle={!demoProfile && (viewProfile.role === 'storekeeper' || viewProfile.role === 'sales')} isDemo={Boolean(demoProfile)} />}
-          {activePage === 'Returns' && <Returns vouchers={viewVouchers} onReturn={confirmReturn} canReturn={!demoProfile && viewProfile.role === 'storekeeper'} />}
+          {activePage === 'Stock Out' && <VoucherList vouchers={viewVouchers} ledger={viewLedger} showOfflineMovements={!demoProfile && (viewProfile.role === 'boss' || viewProfile.role === 'storekeeper')} onCreate={type => { setInitialVoucherType(type || null); setShowVoucher(true) }} onSettle={setPayingVoucher} canCreate={canIssue} canSettle={!demoProfile && viewProfile.role === 'storekeeper'} isDemo={Boolean(demoProfile)} />}
           {activePage === 'Cash records' && (viewProfile.role === 'boss' || viewProfile.role === 'storekeeper') && <CashLedger ledger={viewLedger} />}
           {activePage === 'Reports' && <Reports products={viewProducts} vouchers={viewVouchers} />}
           {activePage === 'Team & access' && <RoleResponsibilities currentRole={viewProfile.role} client={client} canManageUsers={!demoProfile && viewProfile.role === 'boss'} />}
-          {!demoProfile && (viewProfile.role === 'boss' || viewProfile.role === 'storekeeper') && <OfflineStock hidden={activePage !== 'Offline stock'} profile={viewProfile} products={viewProducts} onProductsRefreshed={setProducts} onNotice={setNotice} onQueueCountChanged={setPendingStockCount} onSyncStateChange={setStockSyncing} onConflictCountChanged={setStockConflictCount} />}
+          {!demoProfile && (viewProfile.role === 'storekeeper' || viewProfile.role === 'boss') && <OfflineStock hidden={activePage !== 'Offline stock'} profile={viewProfile} products={viewProducts} onProductsRefreshed={setProducts} onNotice={setNotice} onQueueCountChanged={setPendingStockCount} onSyncStateChange={setStockSyncing} onConflictCountChanged={setStockConflictCount} onStockSynced={refreshAfterStockSync} />}
         </div>
       </main>
       {showVoucher && !demoProfile && <VoucherModal products={viewProducts} role={viewProfile.role} initialType={initialVoucherType} onClose={() => setShowVoucher(false)} onSubmit={createVoucher} saving={saving} />}
@@ -786,7 +743,6 @@ function NotificationsMenu({ lowStock, outOfStock, inventoryActivities, vouchers
   const alarmRequestRef = useRef(0)
   const canSeeLowStock = role === 'boss' || role === 'storekeeper'
   const canSeeInventoryUpdates = role === 'boss' || role === 'storekeeper'
-  const pendingReturns = vouchers.filter(item => item.returnable && !item.returned && item.type !== 'Stock in')
   const unpaidVouchers = vouchers.filter(item => item.type === 'External sale' && item.balance > 0)
 
   const startAlarm = useCallback(async () => {
@@ -888,13 +844,7 @@ function NotificationsMenu({ lowStock, outOfStock, inventoryActivities, vouchers
       page: 'Inventory',
       count: inventoryActivities.length,
     }] : []),
-    ...((role === 'boss' || role === 'storekeeper') && pendingReturns.length > 0 ? [{
-      title: 'Items to return',
-      detail: `${pendingReturns.length} item${pendingReturns.length === 1 ? '' : 's'} must come back.`,
-      page: 'Returns',
-      count: pendingReturns.length,
-    }] : []),
-    ...((role === 'boss' || role === 'storekeeper' || role === 'sales') && unpaidVouchers.length > 0 ? [{
+    ...((role === 'boss' || role === 'storekeeper') && unpaidVouchers.length > 0 ? [{
       title: 'Unpaid customer bills',
       detail: `${unpaidVouchers.length} customer bill${unpaidVouchers.length === 1 ? ' still needs' : 's still need'} payment.`,
       page: 'Stock Out',
@@ -1023,7 +973,7 @@ function RoleResponsibilities({ currentRole, client, canManageUsers }: { current
         <ul>{item.responsibilities.map(responsibility => <li key={responsibility}>{responsibility}</li>)}</ul>
       </section>
     ))}</div>
-    <div className="role-note"><CircleAlert size={17} /><p><b>Adding users:</b> Only the Boss can add users and choose their roles. The Production Lead manages production work, not user access. Boss approval for large stock changes and cancelled slips is not yet in the app.</p></div>
+    <div className="role-note"><CircleAlert size={17} /><p><b>Adding users:</b> Only the Boss can add users and choose their roles. The Manager (Production Lead) manages production work, not user access. Boss approval for large stock changes and cancelled slips is not yet in the app.</p></div>
     {canManageUsers && client
       ? <CreateUserForm client={client} />
       : <section className="panel account-access-note"><h2>User accounts</h2><p>Only the Boss can add users and choose roles. Ask the Boss if you need an account or a new role.</p></section>}
@@ -1319,30 +1269,35 @@ function StockIn({ products, onSubmit, saving }: { products: Product[]; onSubmit
   </>
 }
 
-function VoucherList({ vouchers, onCreate, onSettle, canCreate, canSettle, isDemo }: { vouchers: Voucher[]; onCreate: (type?: 'internal' | 'external') => void; onSettle: (voucher: Voucher) => void; canCreate: boolean; canSettle: boolean; isDemo: boolean }) {
+function VoucherList({ vouchers, ledger, showOfflineMovements, onCreate, onSettle, canCreate, canSettle, isDemo }: { vouchers: Voucher[]; ledger: LedgerEntry[]; showOfflineMovements: boolean; onCreate: (type?: 'internal' | 'external') => void; onSettle: (voucher: Voucher) => void; canCreate: boolean; canSettle: boolean; isDemo: boolean }) {
   const [filter, setFilter] = useState('All slips')
   const [notificationVoucher, setNotificationVoucher] = useState<Voucher | null>(null)
   const internalProductionView = filter === 'Internal Production'
+  const offlineStockOuts = showOfflineMovements
+    ? ledger.filter(entry => entry.entryType === 'STOCK_ADJUSTMENT' && entry.stockEventId && entry.qtyChange !== null && entry.qtyChange < 0)
+    : []
+  const offlineStockOutTotals = new Map<string, number>()
+  for (const entry of offlineStockOuts) {
+    const unit = entry.unit || 'units'
+    offlineStockOutTotals.set(unit, (offlineStockOutTotals.get(unit) || 0) + Math.abs(entry.qtyChange || 0))
+  }
+  const offlineStockOutQuantity = [...offlineStockOutTotals]
+    .map(([unit, quantity]) => `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format(quantity)} ${unit}`)
+    .join(', ') || '0'
   const rows = filter === 'All slips'
     ? vouchers
     : vouchers.filter(item => item.type === (filter === 'Customer sales' ? 'External sale' : filter === 'Stock In' ? 'Stock in' : 'Internal production'))
   return <>
     <PageHeading eyebrow={internalProductionView ? 'INTERNAL PRODUCTION' : 'STOCK OUT'} title={internalProductionView ? 'Internal Production' : 'Stock Out'} description={internalProductionView ? 'Review production requests and notify the responsible person.' : 'Give stock to a team or a customer.'} action={canCreate ? <button className="button button-primary" onClick={() => onCreate(internalProductionView ? 'internal' : undefined)}><Plus size={17} /> {internalProductionView ? 'New production request' : 'New exit slip'}</button> : undefined} />
-    <div className="inventory-summary voucher-summary"><div><span>Slips</span><b>{vouchers.length}</b></div><div><span>Production</span><b>{vouchers.filter(v => v.type === 'Internal production').length}</b></div><div><span>Customer sales</span><b>{vouchers.filter(v => v.type === 'External sale').length}</b></div></div>
+    <div className="inventory-summary voucher-summary"><div><span>Slips</span><b>{vouchers.length}</b></div><div><span>Production</span><b>{vouchers.filter(v => v.type === 'Internal production').length}</b></div><div><span>Customer sales</span><b>{vouchers.filter(v => v.type === 'External sale').length}</b></div>{showOfflineMovements && <div><span>Offline stock-out quantity</span><b>{offlineStockOutQuantity}</b><small>{offlineStockOuts.length} synced movements</small></div>}</div>
+    {showOfflineMovements && <div className="panel inventory-panel">
+      <div className="panel-heading section-heading"><div><h2>Synced offline stock-outs</h2><p>Recorded offline deductions after they synchronize.</p></div><span className="count-badge">{offlineStockOuts.length}</span></div>
+      {offlineStockOuts.length === 0 ? <div className="empty-state">No synced offline stock-outs yet.</div> : <div className="table-wrap"><table><thead><tr><th>PRODUCT</th><th>QUANTITY</th><th>REASON</th><th>RECORDED BY</th><th>DATE</th></tr></thead><tbody>{offlineStockOuts.slice(0, 100).map(entry => <tr key={entry.id}><td><b>{entry.productName || 'Offline stock movement'}</b></td><td>{Math.abs(entry.qtyChange || 0)} {entry.unit || ''}</td><td>{entry.reason || '—'}</td><td>{entry.recordedByName || entry.recordedBy}</td><td>{entry.date}</td></tr>)}</tbody></table></div>}
+    </div>}
     <div className="panel inventory-panel"><div className="inventory-toolbar"><div className="tab-switch">{['All slips', 'Internal Production', 'Customer sales', 'Stock In'].map(item => <button key={item} className={filter === item ? 'selected' : ''} onClick={() => setFilter(item)}>{item}</button>)}</div><button className="button button-secondary"><ArrowDownToLine size={15} /> Save file</button></div>
       <div className="table-wrap"><table><thead><tr><th>SLIP</th><th>FOR</th><th>ITEM</th><th>DATE</th><th>TOTAL</th><th>PAID</th><th>OWED</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>{rows.map(item => <tr key={item.id}><td><span className="voucher-number">#{item.number}</span><small>{item.type}</small></td><td><b>{item.recipient}</b><small>{item.department}</small></td><td>{item.product}</td><td>{item.date}</td><td className="amount-cell">{money(item.total)}</td><td>{money(item.paid)}</td><td>{money(item.balance)}</td><td><Status status={item.status} /></td><td><div className="voucher-row-actions">{item.type === 'Internal production' && item.status !== 'Void' && <button className="button button-whatsapp" onClick={() => setNotificationVoucher(item)}><MessageCircle size={13} /> {isDemo ? 'Preview WhatsApp' : 'Send via WhatsApp'}</button>}{canSettle && item.type === 'External sale' && item.balance > 0 && <button className="button button-return" onClick={() => onSettle(item)}>Add payment</button>}</div></td></tr>)}</tbody></table>{rows.length === 0 && <div className="empty-state">No slips yet.</div>}</div>
     </div>
     {notificationVoucher && <InternalProductionWhatsAppModal key={notificationVoucher.id} voucher={notificationVoucher} onClose={() => setNotificationVoucher(null)} isDemo={isDemo} />}
-  </>
-}
-
-function Returns({ vouchers, onReturn, canReturn }: { vouchers: Voucher[]; onReturn: (voucherId: string) => void; canReturn: boolean }) {
-  const pending = vouchers.filter(item => item.returnable && !item.returned && item.type !== 'Stock in')
-  return <>
-    <PageHeading eyebrow="ITEMS TO RETURN" title="Returns" description="See what must come back. Add items to stock when they are returned." />
-    <div className="panel inventory-panel"><div className="panel-heading section-heading"><div><h2>Waiting to come back</h2><p>Items marked to be returned on an exit slip</p></div><span className="count-badge">{pending.length}</span></div>
-      {pending.length === 0 ? <div className="empty-state">No items are waiting to be returned.</div> : <div className="table-wrap"><table><thead><tr><th>ITEM</th><th>TAKEN BY</th><th>SLIP</th><th>DATE</th><th>AMOUNT OUT</th><th /></tr></thead><tbody>{pending.map(item => <tr key={item.id}><td><b>{item.product}</b><small>Must be returned</small></td><td>{item.recipient}</td><td><span className="voucher-number">#{item.number}</span></td><td>{item.date}</td><td><b>{item.returnQuantity}</b> {item.unit}</td><td>{canReturn && <button className="button button-return" onClick={() => onReturn(item.id)}><Check size={14} /> Add back to stock</button>}</td></tr>)}</tbody></table></div>}
-    </div>
   </>
 }
 
@@ -1394,7 +1349,6 @@ function VoucherModal({ products, role, initialType, onClose, onSubmit, saving }
     {type === 'internal' && <label className="form-label">Department<select name="department"><option>Pressroom</option><option>Sample</option><option>Design</option><option>Finishing</option></select></label>}
     <div className="form-row"><label className="form-label grow">Product<select name="product" value={productId} onChange={event => { setProductId(event.target.value); const selected = products.find(item => item.id === event.target.value); setUnitPrice(type === 'external' ? selected?.price || 0 : selected?.cost || 0) }}>{products.map(item => <option key={item.id} value={item.id}>{item.name} — {item.qty} {item.unit} left</option>)}</select></label><label className="form-label qty-field">Amount<input name="quantity" type="number" min="1" max={type === 'external' ? product?.qty || 1 : undefined} value={qty} onChange={event => setQty(Math.max(1, Number(event.target.value)))} required /></label></div>
     <label className="form-label">Price per item (RWF)<input type="number" min="0" value={unitPrice} readOnly /><small className="input-hint">Change prices in Inventory. This slip uses the saved price.</small></label>
-    <label className="returnable-toggle"><input name="returnable" type="checkbox" /> This item must come back</label>
     {type === 'external' && <label className="form-label">Paid now (RWF)<input name="advance" type="number" min="0" max={total} placeholder="0" /></label>}
     <div className="modal-total"><span>{qty} × {money(unitPrice)}</span><b>Total <strong>{money(total)}</strong></b></div>
     <div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}><Check size={16} /> {saving ? 'Saving…' : type === 'internal' ? 'Create request' : 'Create slip'}</button></div>

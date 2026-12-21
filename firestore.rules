@@ -12,8 +12,9 @@ service cloud.firestore {
 
     function isBossOrStorekeeper() {
       return hasManiferProfile() &&
+        // Legacy Sales profiles are migrated by the authenticated API.
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
-          in ['boss', 'storekeeper'];
+          in ['boss', 'storekeeper', 'sales'];
     }
 
     match /users/{userId} {

@@ -20,6 +20,11 @@ export default defineConfig(({ mode }) => {
             void maniferApi(request, response).catch(next)
           })
         },
+        configurePreviewServer(server) {
+          server.middlewares.use('/api/manifer', (request, response, next) => {
+            void maniferApi(request, response).catch(next)
+          })
+        },
       },
     ],
   }

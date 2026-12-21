@@ -52,6 +52,7 @@ export type OfflineAllocationAudit = {
 
 export type OfflineSnapshot = {
   syncedAt: number
+  offlineAllowancePercent: number
   products: Product[]
   allocations: OfflineAllocation[]
   team: Pick<UserProfile, 'id' | 'fullName' | 'role'>[]
@@ -64,6 +65,10 @@ type CachedWorkspace = {
   profile: UserProfile
   products: Product[]
   savedAt: number
+}
+
+type StoredCachedWorkspace = Omit<CachedWorkspace, 'profile'> & {
+  profile: Omit<UserProfile, 'role'> & { role: UserProfile['role'] | 'sales' }
 }
 
 type EventStatusRow = {
@@ -115,7 +120,17 @@ export async function saveCachedWorkspace(userId: string, profile: UserProfile, 
 export async function getCachedWorkspace(userId: string): Promise<CachedWorkspace | undefined> {
   const database = await openDatabase()
   try {
-    return await requestValue(database.transaction('workspace').objectStore('workspace').get(userId))
+    const cached = await requestValue<StoredCachedWorkspace | undefined>(
+      database.transaction('workspace').objectStore('workspace').get(userId),
+    )
+    if (!cached) return undefined
+    return {
+      ...cached,
+      profile: {
+        ...cached.profile,
+        role: cached.profile.role === 'sales' ? 'storekeeper' : cached.profile.role,
+      },
+    }
   } finally {
     database.close()
   }
@@ -192,7 +207,7 @@ export async function enqueueStockEvent(userId: string, product: Product, change
       const allocation = savedSnapshot.allocations.find(item => item.productId === product.id && item.userId === userId)
       if (!allocation) {
         transaction.abort()
-        throw new Error(`No offline stock allowance is set for ${product.name}. Reconnect or ask the Boss.`)
+        throw new Error(`No offline stock allowance is available for ${product.name}. Reconnect to refresh automatic stock.`)
       }
       const statusById = new Map(statuses.map(row => [row.eventId, row.status]))
       const pendingDeduction = events

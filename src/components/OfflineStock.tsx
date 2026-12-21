@@ -24,9 +24,11 @@ type Props = {
   onQueueCountChanged: (count: number) => void
   onSyncStateChange: (syncing: boolean) => void
   onConflictCountChanged: (count: number) => void
+  onStockSynced: () => void
 }
 
 type StateResponse = {
+  offlineAllowancePercent: number
   products: Product[]
   allocations: OfflineAllocation[]
   team: OfflineSnapshot['team']
@@ -42,7 +44,7 @@ function isOnline(): boolean {
   return navigator.onLine
 }
 
-export default function OfflineStock({ hidden, profile, products, onProductsRefreshed, onNotice, onQueueCountChanged, onSyncStateChange, onConflictCountChanged }: Props) {
+export default function OfflineStock({ hidden, profile, products, onProductsRefreshed, onNotice, onQueueCountChanged, onSyncStateChange, onConflictCountChanged, onStockSynced }: Props) {
   const [online, setOnline] = useState(isOnline)
   const [queue, setQueue] = useState<QueuedStockEvent[]>([])
   const [snapshot, setSnapshot] = useState<OfflineSnapshot>()
@@ -52,9 +54,6 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
   const [productId, setProductId] = useState(products[0]?.id || '')
   const [quantity, setQuantity] = useState(1)
   const [reason, setReason] = useState('')
-  const [selectedUser, setSelectedUser] = useState('')
-  const [limitType, setLimitType] = useState<'fixed' | 'percentage'>('fixed')
-  const [limitValue, setLimitValue] = useState(0)
   const [reviewEvent, setReviewEvent] = useState('')
   const [reviewDecision, setReviewDecision] = useState<'accept' | 'override'>('accept')
   const [reviewBalance, setReviewBalance] = useState(0)
@@ -112,6 +111,7 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
       }
       await refreshQueue()
       await refreshSnapshot()
+      onStockSynced()
       onNotice('Offline stock movements synchronized.')
     } catch (error) {
       if (error instanceof Error) onNotice(`Sync paused. Your pending movements are safe: ${error.message}`)
@@ -119,12 +119,12 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
       syncingRef.current = false
       setSyncing(false)
     }
-  }, [onNotice, profile.id, profile.role, refreshQueue, refreshSnapshot])
+  }, [onNotice, onStockSynced, profile.id, profile.role, refreshQueue, refreshSnapshot])
 
   useEffect(() => {
     let active = true
     void Promise.all([
-      getStockQueue(profile.id),
+      profile.role === 'storekeeper' ? getStockQueue(profile.id) : Promise.resolve([]),
       getOfflineSnapshot(profile.id),
     ]).then(async ([savedQueue, savedSnapshot]) => {
       if (!active) return
@@ -143,7 +143,7 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
       }
     })
     return () => { active = false }
-  }, [onNotice, onProductsRefreshed, profile.id, refreshSnapshot, syncPending])
+  }, [onNotice, onProductsRefreshed, profile.id, profile.role, refreshSnapshot, syncPending])
 
   useEffect(() => {
     if (!online) return
@@ -194,6 +194,7 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
 
   const currentProduct = products.find(item => item.id === productId)
   const myAllocation = snapshot?.allocations.find(item => item.productId === productId && item.userId === profile.id)
+  const productAllocations = snapshot?.allocations.filter(item => item.productId === productId) || []
   const pendingForProduct = queue
     .filter(event => event.productId === productId && event.status === 'pending' && event.change < 0)
     .reduce((total, event) => total + Math.abs(event.change), 0)
@@ -230,23 +231,6 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
     }
   }
 
-  async function saveAllocation(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!selectedUser || !currentProduct) return
-    try {
-      await callFirebaseApiResult('setOfflineAllocation', {
-        productId: currentProduct.id,
-        userId: selectedUser,
-        limitType,
-        limitValue,
-      })
-      await refreshSnapshot()
-      onNotice('Offline allowance updated.')
-    } catch (error) {
-      onNotice(error instanceof Error ? error.message : 'Could not save the offline allowance.')
-    }
-  }
-
   async function resolveConflict(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const conflict = snapshot?.conflicts.find(item => item.eventId === reviewEvent)
@@ -272,9 +256,33 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
   return <section className="offline-stock" hidden={hidden}>
     <div className="offline-status panel">
       <div className={`offline-status-icon ${online ? 'connected' : 'disconnected'}`}>{online ? <Wifi size={18} /> : <WifiOff size={18} />}</div>
-      <div><b>{syncing ? 'Syncing stock movements…' : online ? 'Online' : 'Offline'}</b><span>{pendingCount} pending on this device · {snapshot ? `Stock snapshot ${new Date(snapshot.syncedAt).toLocaleString()}` : 'No offline snapshot saved'}</span></div>
-      <button className="button button-secondary" disabled={!online || syncing} onClick={() => { void syncPending() }}><RefreshCw size={14} /> Sync now</button>
+      <div><b>{syncing ? 'Syncing stock movements…' : online ? 'Online' : 'Offline'}</b><span>{profile.role === 'storekeeper' ? `${pendingCount} pending on this device · ` : ''}{snapshot ? `Stock snapshot ${new Date(snapshot.syncedAt).toLocaleString()}` : 'No offline snapshot saved'}</span></div>
+      {profile.role === 'storekeeper' && <button className="button button-secondary" disabled={!online || syncing} onClick={() => { void syncPending() }}><RefreshCw size={14} /> Sync now</button>}
     </div>
+
+    {profile.role === 'boss' && <div className="panel offline-form offline-readonly">
+      <div className="panel-heading"><div><h2>Offline stock allowance overview</h2><p>Read-only view. Storekeepers prepare allowances while online and manage offline movements.</p></div></div>
+      <label className="form-label">Product<select value={productId} onChange={event => setProductId(event.target.value)}>{products.map(item => <option key={item.id} value={item.id}>{item.name} · {item.sku}</option>)}</select></label>
+      {currentProduct && <div className="offline-quantity">
+        <span>Last synced stock</span><b>{currentProduct.qty} {currentProduct.unit}</b>
+        <span>Product last updated</span><b>{currentProduct.updatedAt ? new Date(currentProduct.updatedAt).toLocaleString() : 'Not available'}</b>
+        <span>Estimated local stock (last server sync)</span><b>{currentProduct.qty} {currentProduct.unit}</b>
+        <span>Per-Storekeeper offline limit</span><b>{typeof snapshot?.offlineAllowancePercent === 'number' ? `${snapshot.offlineAllowancePercent}% of available stock` : 'Not available'}</b>
+      </div>}
+      <p className="offline-help">Unsynced movements stay on the Storekeeper's device and are not included in this view.</p>
+      <div className="offline-allocation-list">
+        {snapshot?.team.map(user => {
+          const allocation = productAllocations.find(item => item.userId === user.id)
+          return <div key={user.id}>
+            <b>{user.fullName}</b>
+            <span>{allocation
+              ? `Offline allowance: ${allocation.allowance} ${currentProduct?.unit || ''} · Offline sales: ${allocation.used} · Remaining: ${Math.max(0, allocation.allowance - allocation.used)} ${currentProduct?.unit || ''}`
+              : 'Not prepared — this Storekeeper must connect and refresh stock before offline sales are available.'}</span>
+          </div>
+        })}
+        {!snapshot?.team.length && <p className="offline-empty">No Storekeepers found.</p>}
+      </div>
+    </div>}
 
     {profile.role === 'storekeeper' && <div className="offline-columns">
       <form className="panel offline-form" onSubmit={event => { void recordMovement(event) }}>
@@ -285,12 +293,13 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
         </div>
         <label className="form-label">Product<select value={productId} onChange={event => setProductId(event.target.value)} required>{products.map(item => <option key={item.id} value={item.id}>{item.name} · {item.sku}</option>)}</select></label>
         {currentProduct && <div className="offline-quantity"><span>Last synced stock</span><b>{currentProduct.qty} {currentProduct.unit}</b><span>Product last updated</span><b>{currentProduct.updatedAt ? new Date(currentProduct.updatedAt).toLocaleString() : 'Not available'}</b><span>Estimated local stock</span><b>{currentProduct.qty + pendingStockDelta} {currentProduct.unit}</b>
-          {direction === 'out' && <><span>Offline allowance remaining</span><b>{myAllocation ? `${remainingAllowance} ${currentProduct.unit}` : 'Not allocated'}</b></>}
+          <span>Offline allowance</span><b>{myAllocation ? `${myAllocation.allowance} ${currentProduct.unit}` : 'Not prepared — connect to refresh stock'}</b>
+          <span>Offline allowance remaining</span><b>{myAllocation ? `${remainingAllowance} ${currentProduct.unit}` : 'Not available offline'}</b>
         </div>}
         <label className="form-label">Quantity<input type="number" min="0.001" step="0.001" value={quantity} onChange={event => setQuantity(Number(event.target.value))} required /></label>
         <label className="form-label">Reason<input value={reason} onChange={event => setReason(event.target.value)} maxLength={200} placeholder="Sale, restock, damaged stock…" /></label>
         <button className="button button-primary" disabled={loading || !products.length}><Check size={15} /> Save {online ? 'movement' : 'offline movement'}</button>
-        {direction === 'out' && !myAllocation && <p className="offline-help">A Boss must allocate an offline allowance before you can record stock out while offline.</p>}
+        {direction === 'out' && !myAllocation && <p className="offline-help">Connect and refresh stock to prepare this product's automatic offline allowance before disconnecting.</p>}
       </form>
 
       <div className="panel offline-queue">
@@ -305,33 +314,15 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
       </div>
     </div>}
 
-    {profile.role === 'boss' && <div className="offline-admin-grid">
-      <form className="panel offline-form" onSubmit={event => { void saveAllocation(event) }}>
-        <div className="panel-heading"><div><h2>Allocate offline stock</h2><p>Reserve stock per product and Storekeeper to prevent online sales using it.</p></div></div>
-        <label className="form-label">Product<select value={productId} onChange={event => setProductId(event.target.value)}>{products.map(item => <option key={item.id} value={item.id}>{item.name} · {item.qty} {item.unit}</option>)}</select></label>
-        <label className="form-label">Storekeeper<select value={selectedUser} onChange={event => setSelectedUser(event.target.value)} required><option value="">Choose a Storekeeper</option>{snapshot?.team.filter(user => user.role === 'storekeeper').map(user => <option key={user.id} value={user.id}>{user.fullName}</option>)}</select></label>
-        <div className="offline-direction">
-          <button type="button" className={limitType === 'fixed' ? 'selected' : ''} onClick={() => setLimitType('fixed')}>Fixed units</button>
-          <button type="button" className={limitType === 'percentage' ? 'selected' : ''} onClick={() => setLimitType('percentage')}>Percentage</button>
-        </div>
-        <label className="form-label">Limit ({limitType === 'percentage' ? '%' : currentProduct?.unit || 'units'})<input type="number" min="0" max={limitType === 'percentage' ? 100 : undefined} step="0.001" value={limitValue} onChange={event => setLimitValue(Number(event.target.value))} required /></label>
-        <button className="button button-primary" disabled={!selectedUser || !currentProduct}>Save allowance</button>
-        <div className="offline-allocation-list">{snapshot?.allocations.map(allocation => {
+    {profile.role === 'storekeeper' && <div className="offline-admin-grid">
+      <div className="panel offline-form">
+        <div className="panel-heading"><div><h2>Automatic offline allowance</h2><p>Each product reserves up to {snapshot?.offlineAllowancePercent ?? 60}% of available stock, subject to stock already reserved.</p></div></div>
+        <div className="offline-allocation-list">{snapshot?.allocations.filter(allocation => allocation.userId === profile.id).map(allocation => {
           const item = products.find(product => product.id === allocation.productId)
           const user = snapshot.team.find(person => person.id === allocation.userId)
           return <div key={`${allocation.productId}-${allocation.userId}`}><b>{item?.name || 'Unknown product'}</b><span>{user?.fullName || 'Unknown user'} · {Math.max(0, allocation.allowance - allocation.used)} / {allocation.allowance} {item?.unit || ''} available</span></div>
         })}</div>
-        <div className="offline-allocation-history">
-          <b>Recent allowance changes</b>
-          {!snapshot?.allocationHistory?.length && <span>No allowance changes recorded yet.</span>}
-          {snapshot?.allocationHistory?.map(entry => {
-            const item = products.find(product => product.id === entry.productId)
-            return <span key={entry.id}>
-              {item?.name || 'Product'} · {snapshot.team.find(user => user.id === entry.userId)?.fullName || 'Storekeeper'} · {entry.previousAllowance} → {entry.allowance} {item?.unit || 'units'} · {new Date(entry.updatedAt).toLocaleString()}
-            </span>
-          })}
-        </div>
-      </form>
+      </div>
 
       <div className="panel offline-conflicts">
         <div className="panel-heading"><div><h2>Stock conflicts</h2><p>Offline events remain in the ledger; review adds an immutable decision record.</p></div><b className="conflict-count">{snapshot?.conflicts.filter(item => !item.reviewed).length || 0}</b></div>
@@ -346,7 +337,7 @@ export default function OfflineStock({ hidden, profile, products, onProductsRefr
       </div>
     </div>}
 
-    {profile.role === 'boss' && reviewEvent && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setReviewEvent('') }}>
+    {profile.role === 'storekeeper' && reviewEvent && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setReviewEvent('') }}>
       <form className="modal offline-review-modal" onSubmit={event => { void resolveConflict(event) }}>
         <div className="modal-heading"><div><h2>Review stock conflict</h2><p>The synced movement is retained in the historical ledger.</p></div><button type="button" className="icon-btn" onClick={() => setReviewEvent('')} aria-label="Close review">×</button></div>
         <label className="form-label">Decision<select value={reviewDecision} onChange={event => setReviewDecision(event.target.value as 'accept' | 'override')}><option value="accept">Accept movement and negative balance</option><option value="override">Correct master balance</option></select></label>

@@ -4,7 +4,7 @@ import { firestore } from './firebase'
 export type UserProfile = {
   id: string
   fullName: string
-  role: 'boss' | 'storekeeper' | 'production' | 'sales'
+  role: 'boss' | 'storekeeper' | 'production'
   department: string | null
 }
 
@@ -50,8 +50,13 @@ export type LedgerEntry = {
   entryType: 'CASH_IN' | 'CASH_OUT' | 'RETURN_BACK' | 'STOCK_ADJUSTMENT'
   amount: number
   qtyChange: number | null
+  stockEventId?: string
+  productId?: string
+  productName?: string
+  unit?: string
   reason: string
   recordedBy: string
+  recordedByName?: string
   date: string
   createdAt: number
 }
@@ -100,6 +105,15 @@ function productColor(category: string): string {
   return 'cyan'
 }
 
+function userRole(value: unknown): UserProfile['role'] | null {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase().replace(/[\s_-]+/g, ' ')
+  if (normalized === 'boss') return 'boss'
+  if (['storekeeper', 'stockkeeper', 'stokekeeper', 'sales'].includes(normalized)) return 'storekeeper'
+  if (['production', 'production lead', 'manager', 'manager (production lead)'].includes(normalized)) return 'production'
+  return null
+}
+
 export function productFromFirestore(id: string, row: Record<string, unknown>): Product {
   const category = String(row.category || '')
   return {
@@ -125,8 +139,8 @@ export async function loadWorkspace(userId: string): Promise<WorkspaceData> {
     throw new Error('Your account is not set up for MANIFER. Ask the Boss to add your role.')
   }
   const profileRow = profileSnapshot.data()
-  const validRoles = ['boss', 'storekeeper', 'production', 'sales'] as const
-  if (!validRoles.includes(profileRow.role)) {
+  const role = userRole(profileRow.role)
+  if (!role) {
     throw new Error('Your MANIFER role is not valid. Ask the Boss to check your account.')
   }
 
@@ -134,7 +148,7 @@ export async function loadWorkspace(userId: string): Promise<WorkspaceData> {
     getDocs(collection(firestore, 'products')),
     getDocs(collection(firestore, 'vouchers')),
     getDocs(collection(firestore, 'voucher_items')),
-    profileRow.role === 'boss' || profileRow.role === 'storekeeper'
+    role === 'boss' || role === 'storekeeper'
       ? getDocs(collection(firestore, 'cash_and_audit_ledger'))
       : Promise.resolve(null),
   ])
@@ -220,8 +234,13 @@ export async function loadWorkspace(userId: string): Promise<WorkspaceData> {
         entryType: row.entryType,
         amount: numberValue(row.amount),
         qtyChange: row.qtyChange === null || row.qtyChange === undefined ? null : numberValue(row.qtyChange),
+        stockEventId: typeof row.stockEventId === 'string' ? row.stockEventId : undefined,
+        productId: typeof row.productId === 'string' ? row.productId : undefined,
+        productName: typeof row.productName === 'string' ? row.productName : undefined,
+        unit: typeof row.unit === 'string' ? row.unit : undefined,
         reason: String(row.reason || ''),
         recordedBy: String(row.recordedBy || ''),
+        recordedByName: typeof row.recordedByName === 'string' ? row.recordedByName : undefined,
         date: dateLabel(row.createdAt),
         createdAt: dateMillis(row.createdAt),
       }
@@ -232,7 +251,7 @@ export async function loadWorkspace(userId: string): Promise<WorkspaceData> {
     profile: {
       id: profileSnapshot.id,
       fullName: String(profileRow.fullName || ''),
-      role: profileRow.role,
+      role,
       department: typeof profileRow.department === 'string' ? profileRow.department : null,
     },
     products,

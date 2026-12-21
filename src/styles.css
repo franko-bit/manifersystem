@@ -292,12 +292,6 @@ td small { display: block; margin-top: 4px; color: #9ca39b; font-size: 8px; }
 .tab-switch button { height: 31px; padding: 0 10px; border: 0; border-radius: 5px; color: #838c83; background: transparent; font-size: 10px; }
 .tab-switch button.selected { color: #387c51; background: #edf6ef; font-weight: 600; }
 .section-heading { align-items: center; padding: 17px 16px !important; }
-.returns-banner { display: flex; align-items: center; gap: 12px; padding: 14px 16px; margin-bottom: 15px; border: 1px solid #f0e5d1; border-radius: 8px; background: #fcf8ef; }
-.return-banner-icon { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; color: #a77532; background: #f7edd9; }
-.returns-banner > div:nth-child(2) { display: grid; gap: 4px; flex: 1; }
-.returns-banner b { color: #554833; font-size: 11px; }
-.returns-banner span { color: #8e816b; font-size: 9px; }
-.returns-banner .banner-pill { padding: 5px 8px; border-radius: 5px; color: #9c6a28; background: #f6ebd4; font-size: 9px; font-weight: 600; }
 .button-return { height: 29px; padding: 0 9px; color: #33784e; border-color: #dceadd; background: #f7fbf7; font-size: 9px; }
 .button-return:hover { background: #eef7ef; }
 .stockin-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(220px, .75fr); align-items: start; gap: 15px; }
@@ -317,8 +311,6 @@ td small { display: block; margin-top: 4px; color: #9ca39b; font-size: 8px; }
 .stockin-help p, .stockin-help li { color: #858e85; font-size: 10px; line-height: 1.65; }
 .stockin-help p { margin: 0; }
 .stockin-help ul { display: grid; gap: 7px; padding-left: 17px; margin: 0; }
-.returnable-toggle { display: flex; align-items: center; gap: 8px; margin: 2px 0 13px; color: #5d695e; font-size: 10px; }
-.returnable-toggle input { accent-color: #28774b; }
 .cash-stats { grid-template-columns: repeat(3, 1fr); margin-bottom: 15px; }
 .cash-description { display: flex; align-items: center; gap: 8px; color: #4b554b; }
 .cash-description b { font-size: 10px; font-weight: 600; }
@@ -547,8 +539,6 @@ td small { display: block; margin-top: 4px; color: #9ca39b; font-size: 8px; }
   .middle-grid { gap: 10px; margin-top: 10px; }
   .report-grid { grid-template-columns: 1fr; }
   .report-card p { min-height: auto; }
-  .returns-banner { align-items: flex-start; }
-  .returns-banner .banner-pill { display: none; }
   .cash-stats { grid-template-columns: 1fr; }
   .cash-stats .stat-card { padding: 12px; }
   .cash-stats .stat-bottom { align-items: center; flex-direction: row; }
